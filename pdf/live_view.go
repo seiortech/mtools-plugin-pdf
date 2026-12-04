@@ -82,6 +82,7 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 					Height:   28,
 					Width:    28,
 					Disabled: u.currentPage <= 1,
+					Tooltip:  u.t("pdf.page_prev", "Previous Page"),
 				}),
 				liveNode("pdf.page_readout", pluginapi.UINodeText, pluginapi.UITextProps{
 					Text:        fmt.Sprintf("%d / %d", u.currentPage, totalPages),
@@ -98,6 +99,7 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 					Height:   28,
 					Width:    28,
 					Disabled: u.currentPage >= totalPages,
+					Tooltip:  u.t("pdf.page_next", "Next Page"),
 				}),
 			),
 			liveNode("pdf.zoom_box", pluginapi.UINodeRow, pluginapi.UIContainerProps{
@@ -116,6 +118,7 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 					Height:   28,
 					Width:    28,
 					Disabled: u.zoom <= minZoomFactor+0.01,
+					Tooltip:  u.t("pdf.zoom_out", "Zoom Out"),
 				}),
 				liveNode("pdf.zoom_readout", pluginapi.UINodeText, pluginapi.UITextProps{
 					Text:        fmt.Sprintf("%.0f%%", u.effectiveZoomLocked()*100),
@@ -132,6 +135,7 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 					Height:   28,
 					Width:    28,
 					Disabled: u.zoom >= maxZoomFactor-0.01,
+					Tooltip:  u.t("pdf.zoom_in", "Zoom In"),
 				}),
 				liveNode("pdf.zoom_fit", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:   u.t("pdf.zoom_fit", "Fit"),
@@ -731,6 +735,7 @@ func (u *LiveUI) buildStatusBannerLocked() *pluginapi.UINode {
 					Variant:  "ghost",
 					Width:    24,
 					Height:   24,
+					Tooltip:  u.t("pdf.dismiss", "Dismiss"),
 				}),
 			),
 			liveNode("pdf.result.txt", pluginapi.UINodeText, pluginapi.UITextProps{
@@ -1004,7 +1009,7 @@ func (u *LiveUI) buildFileListLocked(prefix string, items []liveFileItem, reorde
 		}
 		rowChildren = append(rowChildren,
 			liveNode(id+".rm", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-				Icon: "trash", IconOnly: true, Variant: "danger", Width: 28, Height: 28, Disabled: u.running,
+				Icon: "trash", IconOnly: true, Variant: "danger", Width: 28, Height: 28, Disabled: u.running, Tooltip: u.t("pdf.remove_file", "Remove"),
 			}),
 		)
 		out = append(out, liveNode(id, pluginapi.UINodeRow, pluginapi.UIContainerProps{
