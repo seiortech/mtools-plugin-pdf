@@ -2,6 +2,8 @@
 
 PDF Utility sidecar plugin for **mtools** (`com.mtools.pdf`).
 
+Includes PDF merge, split/extract, images-to-PDF, Office-to-PDF conversion, and interactive PDF signature placement with Draw & Photo Signature Studio and local signature vault.
+
 ## Build & Package
 
 ```sh

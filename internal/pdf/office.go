@@ -10,6 +10,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
+
+	"github.com/seiortech/mtools-sdk/pluginapi"
+)
+
+var (
+	detectOfficeEnginesFn    = DetectOfficeEngines
+	convertWithLibreOfficeFn = convertWithLibreOffice
+	convertWithMSOfficeFn    = convertWithMSOffice
+	convertWithAppleIWorkFn  = convertWithAppleIWork
+	officeGOOS               = func() string { return runtime.GOOS }
 )
 
 // OfficeEngine selects which local engine converts Office/iWork documents to PDF.
@@ -263,12 +274,22 @@ func ConvertOfficeToPDFWithSpec(ctx context.Context, spec OfficeConvertSpec) (st
 		return "", fmt.Errorf("%w: input document unavailable: %v", ErrConversionFailed, err)
 	}
 
-	status := DetectOfficeEngines(spec.SofficePath)
+	log := pluginapi.LoggerFromContext(ctx).With("component", "office")
+	start := time.Now()
+
+	status := detectOfficeEnginesFn(spec.SofficePath)
+	log.Debug("office engines detected",
+		"libreoffice", status.LibreOfficePath != "",
+		"msoffice", strings.Join(status.MSOfficeApps, ","),
+		"iwork", strings.Join(status.IWorkApps, ","),
+	)
 	ext := strings.ToLower(filepath.Ext(inAbs))
-	backend, err := ResolveOfficeBackend(engine, ext, status, runtime.GOOS)
+	backend, err := ResolveOfficeBackend(engine, ext, status, officeGOOS())
 	if err != nil {
+		log.Error("office backend resolution failed", "file", filepath.Base(inAbs), "ext", ext, "requested_engine", string(engine), "err", pluginapi.RedactString(err.Error()))
 		return "", err
 	}
+	log.Info("starting office conversion", "file", filepath.Base(inAbs), "ext", ext, "requested_engine", string(engine), "backend", string(backend))
 
 	if err := os.MkdirAll(spec.OutputDir, 0o755); err != nil {
 		return "", fmt.Errorf("failed to create destination directory: %w", err)
@@ -286,29 +307,67 @@ func ConvertOfficeToPDFWithSpec(ctx context.Context, spec OfficeConvertSpec) (st
 
 	switch backend {
 	case OfficeEngineLibreOffice:
-		err = convertWithLibreOffice(ctx, status.LibreOfficePath, inAbs, stageDir)
+		err = convertWithLibreOfficeFn(ctx, status.LibreOfficePath, inAbs, stageDir)
 	case OfficeEngineMSOffice:
-		err = convertWithMSOffice(ctx, inAbs, stagedPDF)
+		err = convertWithMSOfficeFn(ctx, inAbs, stagedPDF)
 	case OfficeEngineAppleIWork:
-		err = convertWithAppleIWork(ctx, inAbs, stagedPDF)
+		err = convertWithAppleIWorkFn(ctx, inAbs, stagedPDF)
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedEngine, backend)
 	}
+
+	// Divergent strategy: when Auto chooses Microsoft Office COM and it fails
+	// without cancellation, fall back to LibreOffice if available.
+	if backend == OfficeEngineMSOffice && err != nil && ctx.Err() == nil && engine == OfficeEngineAuto && status.LibreOfficePath != "" {
+		log.Warn("Microsoft Office COM failed; falling back to LibreOffice",
+			"file", filepath.Base(inAbs),
+			"err", pluginapi.RedactString(err.Error()),
+		)
+		fallbackStageDir, fbErr := os.MkdirTemp(spec.OutputDir, ".mtools-office-fallback-*")
+		if fbErr == nil {
+			defer os.RemoveAll(fallbackStageDir)
+			loErr := convertWithLibreOfficeFn(ctx, status.LibreOfficePath, inAbs, fallbackStageDir)
+			if loErr == nil {
+				stagedPDF = filepath.Join(fallbackStageDir, baseName+".pdf")
+				backend = OfficeEngineLibreOffice
+				err = nil
+			} else if ctx.Err() != nil {
+				err = ctx.Err()
+			} else {
+				err = fmt.Errorf("%w: Microsoft Office failed (%v); LibreOffice fallback also failed (%v)", ErrConversionFailed, err, loErr)
+			}
+		}
+	}
+
 	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			log.Warn("office conversion canceled", "file", filepath.Base(inAbs), "backend", string(backend))
+		} else {
+			log.Error("office conversion failed", "file", filepath.Base(inAbs), "backend", string(backend), "err", pluginapi.RedactString(err.Error()))
+		}
 		return "", err
 	}
 	if err := ctx.Err(); err != nil {
+		log.Warn("office conversion canceled", "file", filepath.Base(inAbs), "backend", string(backend))
 		return "", err
 	}
 
 	st, err := os.Stat(stagedPDF)
 	if err != nil || st.IsDir() || st.Size() == 0 {
+		log.Error("office conversion produced no output", "file", filepath.Base(inAbs), "backend", string(backend))
 		return "", fmt.Errorf("%w: output PDF not generated", ErrConversionFailed)
 	}
 
 	if err := replaceFileAtomic(stagedPDF, finalPDF); err != nil {
+		log.Error("office conversion failed to publish output", "file", filepath.Base(inAbs), "backend", string(backend), "err", pluginapi.RedactString(err.Error()))
 		return "", fmt.Errorf("%w: publish output PDF: %v", ErrConversionFailed, err)
 	}
+	log.Info("office conversion completed",
+		"file", filepath.Base(inAbs),
+		"backend", string(backend),
+		"output", filepath.Base(finalPDF),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return finalPDF, nil
 }
 
@@ -322,6 +381,8 @@ func libreOfficeProfileURI(dir string) string {
 }
 
 func convertWithLibreOffice(ctx context.Context, sofficePath, inAbs, stageDir string) error {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "office", "engine", "libreoffice")
+	log.Debug("invoking LibreOffice", "file", filepath.Base(inAbs))
 	profileDir := filepath.Join(stageDir, ".lo-profile")
 	args := []string{
 		"-env:UserInstallation=" + libreOfficeProfileURI(profileDir),
@@ -340,6 +401,7 @@ func convertWithLibreOffice(ctx context.Context, sofficePath, inAbs, stageDir st
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		log.Error("LibreOffice conversion failed", "file", filepath.Base(inAbs), "err", pluginapi.RedactString(err.Error()))
 		return fmt.Errorf("%w: %s (%v)", ErrConversionFailed, strings.TrimSpace(string(out)), err)
 	}
 	return nil

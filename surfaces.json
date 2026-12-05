@@ -38,6 +38,12 @@
           "label": "Office to PDF",
           "fields": ["office_file", "output_dir"],
           "action": "office"
+        },
+        {
+          "id": "sign",
+          "label": "Sign PDF",
+          "fields": ["sign_file", "output_file"],
+          "action": "sign"
         }
       ],
       "fields": [
@@ -85,6 +91,12 @@
           "required": true
         },
         {
+          "id": "sign_file",
+          "kind": "files",
+          "label": "PDF Document to Sign",
+          "required": true
+        },
+        {
           "id": "output_file",
           "kind": "text",
           "label": "Output File Path",
@@ -122,6 +134,11 @@
           "id": "office",
           "label": "Convert Office to PDF",
           "inputs": ["office_file", "output_dir"]
+        },
+        {
+          "id": "sign",
+          "label": "Sign PDF",
+          "inputs": ["sign_file", "output_file"]
         },
         {
           "id": "fetch_pdfium",

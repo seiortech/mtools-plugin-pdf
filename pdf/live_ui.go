@@ -13,6 +13,7 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -110,7 +111,8 @@ type LiveUI struct {
 	renderCtx     context.Context
 	renderCancel  context.CancelFunc
 
-	activeTab string // "merge", "split", "images", "office"
+	activeTab       string // "merge", "split", "images", "office", "sign"
+	pluginsDataRoot string
 
 	// Merge
 	mergeFiles      []liveFileItem
@@ -174,6 +176,31 @@ type LiveUI struct {
 	resultAuthorized bool
 	jobCancel        context.CancelFunc
 	jobGen           uint64
+	lastGeneratedPDF string
+
+	// Sign & Signature Studio state
+	signFile              *liveFileItem
+	vault                 *pdfeng.SignatureVault
+	vaultAssets           map[string]string
+	vaultFiles            map[string]string
+	placements            []pdfeng.PlacedSignature
+	placedAssets          map[string]string
+	placedVisKey          map[string]placedVisualKey
+	visualAssets          map[placedVisualKey]*sharedPlacedAsset
+	activeSignID          string
+	nextSigSeq            int
+	lockAspect            bool
+	signStatusMsg         string
+	signErrMsg            string
+	signExporting         bool
+	signExportDone        bool
+	signExportPath        string
+	signExportErr         string
+	signExportProgress    float64
+	signExportProgressMsg string
+	signExportCancel      context.CancelFunc
+	signExportGen         uint64
+	studio                studioState
 }
 
 // NewLiveUI creates a LiveUI instance for PDF Utility.
@@ -207,6 +234,18 @@ func NewLiveUI() *LiveUI {
 		renderSem:        make(chan struct{}, 2),
 		inFlightRenders:  make(map[pageAssetKey]bool),
 		previewRenderErr: make(map[pageAssetKey]string),
+		vaultAssets:      make(map[string]string),
+		vaultFiles:       make(map[string]string),
+		placedAssets:     make(map[string]string),
+		placedVisKey:     make(map[string]placedVisualKey),
+		visualAssets:     make(map[placedVisualKey]*sharedPlacedAsset),
+		lockAspect:       true,
+		studio: studioState{
+			penWidth:  3.0,
+			threshold: 0.80,
+			contrast:  1.5,
+			photoInk:  pdfeng.InkBlack,
+		},
 	}
 }
 
@@ -239,6 +278,13 @@ func (u *LiveUI) resetRenderCtxLocked() {
 	u.renderCtx, u.renderCancel = context.WithCancel(base)
 }
 
+func (u *LiveUI) loggerLocked(session *pluginapi.UISession) *slog.Logger {
+	if session != nil {
+		return session.Logger().With("component", "liveui")
+	}
+	return pluginapi.DefaultLogger().With("component", "liveui")
+}
+
 func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, session *pluginapi.UISession) (pluginapi.UITree, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -266,6 +312,11 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 	}
 	u.appSettingsFile = params.Settings["app_settings_file"]
 	u.sharedPDFiumDir = params.Settings["shared_pdfium_dir"]
+	if pdr := strings.TrimSpace(params.Settings["plugins_data_root"]); pdr != "" {
+		u.pluginsDataRoot = pdr
+	} else if u.pluginsDataRoot == "" && u.dataDir != "" && filepath.Base(u.dataDir) == "com.mtools.pdf" {
+		u.pluginsDataRoot = filepath.Dir(u.dataDir)
+	}
 	u.lastSettings = make(map[string]string, len(params.Settings))
 	for k, v := range params.Settings {
 		u.lastSettings[k] = v
@@ -280,6 +331,11 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 	if ec, ok := u.renderer.(interface{ CheckEngine() error }); ok {
 		u.previewEngineErr = ec.CheckEngine()
 	}
+	u.initSignVaultLocked(session)
+	u.loggerLocked(session).Info("pdf live session opened",
+		"office_engine", string(u.officeEngine),
+		"detected_office", u.officeStatus.Summary(),
+	)
 
 	return u.buildTreeLocked(), nil
 }
@@ -339,6 +395,10 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 	if u.previewEngineErr == nil && len(u.previewPages) > 0 {
 		u.triggerVisiblePageRendersLocked(session)
 	}
+	u.loggerLocked(session).Info("settings reloaded",
+		"office_engine", string(u.officeEngine),
+		"detected_office", u.officeStatus.Summary(),
+	)
 }
 
 func (u *LiveUI) configureRendererLocked(settings map[string]string) {
@@ -394,6 +454,7 @@ func (u *LiveUI) configureRendererLocked(settings map[string]string) {
 func (u *LiveUI) Close(ctx context.Context) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.loggerLocked(u.lastSession).Info("pdf live session closed")
 	if u.zoomDebounce != nil {
 		u.zoomDebounce.Stop()
 		u.zoomDebounce = nil
@@ -401,6 +462,10 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	if u.jobCancel != nil {
 		u.jobCancel()
 		u.jobCancel = nil
+	}
+	if u.signExportCancel != nil {
+		u.signExportCancel()
+		u.signExportCancel = nil
 	}
 	if u.renderCancel != nil {
 		u.renderCancel()
@@ -410,8 +475,11 @@ func (u *LiveUI) Close(ctx context.Context) error {
 		u.sessionCancel()
 		u.sessionCancel = nil
 	}
+	u.closeStudioLocked(u.lastSession)
 	u.clearPageAssetsLocked(u.lastSession)
 	u.clearImageAssetsLocked(u.lastSession)
+	u.clearPlacementAssetsLocked(u.lastSession)
+	u.clearVaultAssetsLocked(u.lastSession)
 	if u.pagePNGCache != nil {
 		u.pagePNGCache.Clear()
 	}
@@ -518,12 +586,35 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 		}
 	case "pdf.tabs":
 		if ev.Kind == pluginapi.UIEventSelect && ev.Value != "" && ev.Value != u.activeTab {
+			if u.activeTab == "sign" {
+				u.closeStudioLocked(session)
+				u.activeSignID = ""
+			}
 			u.activeTab = ev.Value
 			u.inlineError = ""
 			u.resultMsg = ""
 			u.resultOutputs = nil
 			u.resultAuthorized = false
 			u.rebuildPreviewLocked(session, true)
+		}
+	case "pdf.handoff_sign":
+		if ev.Kind == pluginapi.UIEventClick {
+			target := ""
+			if len(u.resultOutputs) == 1 && strings.EqualFold(filepath.Ext(u.resultOutputs[0]), ".pdf") {
+				target = u.resultOutputs[0]
+			} else if u.lastGeneratedPDF != "" {
+				target = u.lastGeneratedPDF
+			}
+			if target != "" {
+				u.activeTab = "sign"
+				u.inlineError = ""
+				u.resultMsg = ""
+				u.resultOutputs = nil
+				u.resultAuthorized = false
+				u.loadSignPDFLocked(ctx, target, session)
+			} else {
+				shouldRender = false
+			}
 		}
 	case "pdf.main_split":
 		if ev.Kind == pluginapi.UIEventResize {
@@ -695,12 +786,20 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 		}
 	case "pdf.root":
 		if ev.Kind == pluginapi.UIEventShortcut {
-			shouldRender = u.handleShortcutLocked(ev.Value, session)
+			if u.activeTab == "sign" && u.handleSignShortcutLocked(ev.Value, session) {
+				shouldRender = true
+			} else {
+				shouldRender = u.handleShortcutLocked(ev.Value, session)
+			}
 		} else {
 			shouldRender = false
 		}
 	default:
-		shouldRender = u.handleDynamicEventLocked(ev, session)
+		if u.handleSignOrStudioEventLocked(ctx, ev, session) {
+			shouldRender = true
+		} else {
+			shouldRender = u.handleDynamicEventLocked(ev, session)
+		}
 	}
 
 	if !shouldRender {
@@ -774,6 +873,12 @@ func (u *LiveUI) handleDynamicEventLocked(ev pluginapi.UIEvent, session *plugina
 			if u.activeTab == "split" && u.splitMode == "range" && len(u.previewPages) > 0 {
 				u.splitPageRange = togglePageInRange(u.splitPageRange, p, len(u.previewPages))
 				u.validateSplitInputsLocked()
+			} else if u.activeTab == "sign" {
+				if u.activeSignID != "" {
+					u.activeSignID = ""
+					return true
+				}
+				return false
 			}
 			return true
 		}
@@ -994,6 +1099,10 @@ func (u *LiveUI) rebuildPreviewLocked(session *pluginapi.UISession, resetScroll 
 	case "office":
 		if len(u.officePreviewFiles) > 0 {
 			addPDFFiles(u.officePreviewFiles)
+		}
+	case "sign":
+		if u.signFile != nil {
+			addPDFFiles([]liveFileItem{*u.signFile})
 		}
 	}
 
@@ -1650,7 +1759,8 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 	if u.sessionCtx != nil {
 		baseCtx = u.sessionCtx
 	}
-	jobCtx, cancel := context.WithCancel(baseCtx)
+	log := u.loggerLocked(session)
+	jobCtx, cancel := context.WithCancel(pluginapi.WithLogger(baseCtx, log))
 	u.jobGen++
 	curGen := u.jobGen
 	u.jobCancel = cancel
@@ -1694,6 +1804,9 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 		} else {
 			u.progress = 100
 			u.resultOutputs = res.Outputs
+			if len(res.Outputs) == 1 && strings.EqualFold(filepath.Ext(res.Outputs[0]), ".pdf") {
+				u.lastGeneratedPDF = res.Outputs[0]
+			}
 			u.resultMsg = res.Summary
 			if u.resultMsg == "" {
 				u.resultMsg = u.t("pdf.complete", "Completed.")
@@ -1718,6 +1831,15 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 			}
 		}
 		u.mu.Unlock()
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, job.ErrCanceled) {
+				log.Warn("live job canceled", "op", string(pdfJob.Op))
+			} else {
+				log.Error("live job failed", "op", string(pdfJob.Op), "err", pluginapi.RedactString(err.Error()))
+			}
+		} else {
+			log.Info("live job completed", "op", string(pdfJob.Op), "outputs", len(res.Outputs))
+		}
 		_ = u.renderAndSend(session)
 	}()
 }

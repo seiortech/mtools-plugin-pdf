@@ -2,11 +2,14 @@ package pdf
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/seiortech/mtools-sdk/job"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 // OpType represents the PDF processing mode.
@@ -33,10 +36,26 @@ type PDFJob struct {
 }
 
 // Run executes the PDF operation as a background job.
-func (j PDFJob) Run(ctx context.Context, progress func(job.Progress)) (job.Result, error) {
+func (j PDFJob) Run(ctx context.Context, progress func(job.Progress)) (res job.Result, err error) {
 	if progress == nil {
 		progress = func(job.Progress) {}
 	}
+
+	log := pluginapi.LoggerFromContext(ctx).With("component", "job", "op", string(j.Op))
+	start := time.Now()
+	log.Info("pdf job started", "files", len(j.InputFiles))
+	defer func() {
+		dur := time.Since(start).Milliseconds()
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, job.ErrCanceled) {
+				log.Warn("pdf job canceled", "duration_ms", dur)
+			} else {
+				log.Error("pdf job failed", "duration_ms", dur, "err", pluginapi.RedactString(err.Error()))
+			}
+			return
+		}
+		log.Info("pdf job completed", "outputs", len(res.Outputs), "duration_ms", dur)
+	}()
 
 	progress(job.Progress{Done: 10, Total: 100, Unit: "%", Message: "Starting " + string(j.Op) + "..."})
 

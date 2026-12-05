@@ -1,12 +1,16 @@
 package pdf
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 func TestParseOfficeEngine(t *testing.T) {
@@ -129,4 +133,118 @@ func TestOfficeStagedAtomicOutputSafety(t *testing.T) {
 			t.Fatalf("leftover staging directory found: %s", e.Name())
 		}
 	}
+}
+
+func TestOfficeAutoFallbackMSOfficeToLibreOffice(t *testing.T) {
+	origDetect := detectOfficeEnginesFn
+	origLO := convertWithLibreOfficeFn
+	origMS := convertWithMSOfficeFn
+	origGOOS := officeGOOS
+	t.Cleanup(func() {
+		detectOfficeEnginesFn = origDetect
+		convertWithLibreOfficeFn = origLO
+		convertWithMSOfficeFn = origMS
+		officeGOOS = origGOOS
+	})
+
+	officeGOOS = func() string { return "windows" }
+	detectOfficeEnginesFn = func(string) OfficeEngineStatus {
+		return OfficeEngineStatus{
+			LibreOfficePath: `C:\LibreOffice\soffice.exe`,
+			MSOfficeApps:    []string{"Excel"},
+		}
+	}
+
+	dir := t.TempDir()
+	inFile := filepath.Join(dir, "sheet.xlsx")
+	if err := os.WriteFile(inFile, []byte("xlsx"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("auto falls back when msoffice fails", func(t *testing.T) {
+		outDir := filepath.Join(dir, "out-fallback")
+		loCalled := false
+		convertWithMSOfficeFn = func(context.Context, string, string) error {
+			return errors.New("Excel COM failed")
+		}
+		convertWithLibreOfficeFn = func(_ context.Context, _ string, inAbs, stageDir string) error {
+			loCalled = true
+			base := strings.TrimSuffix(filepath.Base(inAbs), filepath.Ext(inAbs))
+			return os.WriteFile(filepath.Join(stageDir, base+".pdf"), []byte("%PDF-1.4\n"), 0o644)
+		}
+
+		var logBuf bytes.Buffer
+		ctx := pluginapi.WithLogger(context.Background(), pluginapi.NewLogger(&logBuf, &pluginapi.LogHandlerOptions{
+			Level: slog.LevelDebug,
+		}))
+		outPDF, err := ConvertOfficeToPDFWithSpec(ctx, OfficeConvertSpec{
+			Engine:    OfficeEngineAuto,
+			InputFile: inFile,
+			OutputDir: outDir,
+		})
+		if err != nil {
+			t.Fatalf("expected fallback success, got %v", err)
+		}
+		if !loCalled {
+			t.Fatal("expected LibreOffice fallback to be called")
+		}
+		if _, err := os.Stat(outPDF); err != nil {
+			t.Fatalf("expected output PDF at %s: %v", outPDF, err)
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, `"mtools_log":"1"`) || !strings.Contains(logs, `"level":"warn"`) || !strings.Contains(logs, "falling back to LibreOffice") {
+			t.Fatalf("expected structured warn fallback log, got:\n%s", logs)
+		}
+	})
+
+	t.Run("auto does not fall back on canceled context", func(t *testing.T) {
+		outDir := filepath.Join(dir, "out-cancel")
+		loCalled := false
+		ctx, cancel := context.WithCancel(context.Background())
+		convertWithMSOfficeFn = func(context.Context, string, string) error {
+			cancel()
+			return context.Canceled
+		}
+		convertWithLibreOfficeFn = func(context.Context, string, string, string) error {
+			loCalled = true
+			return nil
+		}
+
+		_, err := ConvertOfficeToPDFWithSpec(ctx, OfficeConvertSpec{
+			Engine:    OfficeEngineAuto,
+			InputFile: inFile,
+			OutputDir: outDir,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if loCalled {
+			t.Fatal("LibreOffice fallback should not run when context is canceled")
+		}
+	})
+
+	t.Run("explicit msoffice does not fall back", func(t *testing.T) {
+		outDir := filepath.Join(dir, "out-explicit")
+		loCalled := false
+		wantErr := errors.New("explicit Excel COM error")
+		convertWithMSOfficeFn = func(context.Context, string, string) error {
+			return wantErr
+		}
+		convertWithLibreOfficeFn = func(context.Context, string, string, string) error {
+			loCalled = true
+			return nil
+		}
+
+		_, err := ConvertOfficeToPDFWithSpec(context.Background(), OfficeConvertSpec{
+			Engine:    OfficeEngineMSOffice,
+			InputFile: inFile,
+			OutputDir: outDir,
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("expected %v, got %v", wantErr, err)
+		}
+		if loCalled {
+			t.Fatal("explicit OfficeEngineMSOffice should not fall back to LibreOffice")
+		}
+	})
 }

@@ -3,7 +3,7 @@
   "id": "com.mtools.pdf",
   "name": "PDF Utility",
   "version": "1.0.0",
-  "description": "Merge, split, extract, and convert images & office files to PDF.",
+  "description": "Merge, split, extract, convert images & office files, and stamp signatures on PDF documents.",
   "publisher": {
     "name": "mtools Team"
   },
@@ -17,7 +17,7 @@
     {
       "id": "pdf",
       "name": "PDF Utility",
-      "description": "Merge, split, extract, and convert images & office files to PDF.",
+      "description": "Merge, split, extract, convert images & office files, and stamp signatures on PDF documents.",
       "category": "Document"
     }
   ]

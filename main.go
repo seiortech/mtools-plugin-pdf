@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -32,7 +37,7 @@ func (s *pdfServer) Inspect(ctx context.Context, p pluginapi.InspectParams) (plu
 	}
 
 	// Inspect page counts for files
-	for _, fieldID := range []string{"split_file", "extract_file"} {
+	for _, fieldID := range []string{"split_file", "extract_file", "sign_file"} {
 		if files, ok := p.Inputs[fieldID]; ok && len(files) > 0 && files[0] != "" {
 			if count, err := pdf.GetPageCount(ctx, files[0]); err == nil {
 				res.Fields[fieldID] = pluginapi.InspectFieldUpdate{
@@ -61,10 +66,20 @@ func (s *pdfServer) Inspect(ctx context.Context, p pluginapi.InspectParams) (plu
 	return res, nil
 }
 
-func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pluginapi.Progress) error) (pluginapi.RunResult, error) {
+func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pluginapi.Progress) error) (res pluginapi.RunResult, err error) {
 	if p.Tool != "pdf" {
 		return pluginapi.RunResult{}, errors.New("unsupported tool")
 	}
+
+	log := pluginapi.LoggerFromContext(ctx).With("component", "runner", "action", p.Action, "job_id", p.JobID)
+	log.Info("action started")
+	defer func() {
+		if err != nil {
+			log.Error("action failed", "err", pluginapi.RedactString(err.Error()))
+			return
+		}
+		log.Info("action completed", "outputs", len(res.Outputs))
+	}()
 
 	switch p.Action {
 	case "merge":
@@ -281,6 +296,85 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 			JobID:   p.JobID,
 			Outputs: outputs,
 			Summary: fmt.Sprintf("Converted %d document(s) to PDF", len(outputs)),
+		}, nil
+
+	case "sign":
+		inFiles := p.Inputs["sign_file"]
+		if len(inFiles) == 0 || inFiles[0] == "" {
+			return pluginapi.RunResult{}, pdf.ErrEmptyInput
+		}
+		inFile := inFiles[0]
+		outFiles := p.Inputs["output_file"]
+		if len(outFiles) == 0 || outFiles[0] == "" {
+			return pluginapi.RunResult{}, errors.New("missing output file")
+		}
+		outFile := outFiles[0]
+		type rawSignPlacement struct {
+			ID        string  `json:"id"`
+			Page      int     `json:"page"`
+			X         float64 `json:"x"`
+			Y         float64 `json:"y"`
+			Width     float64 `json:"width"`
+			Height    float64 `json:"height"`
+			Rotation  float64 `json:"rotation"`
+			Opacity   float64 `json:"opacity"`
+			Base64PNG string  `json:"base64_png"`
+		}
+		var placements []pdf.PlacedSignature
+		if rawJSON, ok := p.Inputs["placements"]; ok && len(rawJSON) > 0 && rawJSON[0] != "" {
+			var rawList []rawSignPlacement
+			if err := json.Unmarshal([]byte(rawJSON[0]), &rawList); err == nil {
+				for _, r := range rawList {
+					var img image.Image
+					if r.Base64PNG != "" {
+						if data, err := base64.StdEncoding.DecodeString(r.Base64PNG); err == nil {
+							img, _ = png.Decode(bytes.NewReader(data))
+						}
+					}
+					placements = append(placements, pdf.PlacedSignature{
+						ID:       r.ID,
+						Page:     r.Page,
+						X:        r.X,
+						Y:        r.Y,
+						Width:    r.Width,
+						Height:   r.Height,
+						Rotation: r.Rotation,
+						Opacity:  r.Opacity,
+						Crop:     pdf.DefaultNormalizedRect(),
+						InkMode:  pdf.InkOriginal,
+						Image:    img,
+					})
+				}
+			}
+		}
+		_ = emit(pluginapi.Progress{
+			JobID:   p.JobID,
+			Done:    10,
+			Total:   100,
+			Unit:    "%",
+			Message: "Signing PDF document...",
+			LogLine: fmt.Sprintf("Signing %s with %d placement(s)", filepath.Base(inFile), len(placements)),
+		})
+		if err := pdf.SignPDF(ctx, pdf.SignRequest{
+			InFile:     inFile,
+			OutFile:    outFile,
+			Signatures: placements,
+		}, func(done float64, msg string) {
+			_ = emit(pluginapi.Progress{
+				JobID:   p.JobID,
+				Done:    done * 100,
+				Total:   100,
+				Unit:    "%",
+				Message: msg,
+				LogLine: msg,
+			})
+		}); err != nil {
+			return pluginapi.RunResult{}, err
+		}
+		return pluginapi.RunResult{
+			JobID:   p.JobID,
+			Outputs: []string{outFile},
+			Summary: fmt.Sprintf("Signed PDF saved to %s", filepath.Base(outFile)),
 		}, nil
 
 	case "fetch_pdfium":

@@ -193,6 +193,21 @@ func (c *PageBitmapCache) Get(pdfPath string, pageNum int, scale float64) (image
 	return nil, false
 }
 
+// GetNearest returns any available cached image for the given PDF and page number,
+// useful for smooth continuous zooming before a new raster completes.
+func (c *PageBitmapCache) GetNearest(pdfPath string, pageNum int) (image.Image, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for elem := c.evictList.Front(); elem != nil; elem = elem.Next() {
+		entry := elem.Value.(*cacheEntry)
+		if entry.key.PDFPath == pdfPath && entry.key.PageNum == pageNum {
+			return entry.img, true
+		}
+	}
+	return nil, false
+}
+
 // Put stores a rendered page image in the cache, evicting oldest entries to stay within capacity and byte budget.
 func (c *PageBitmapCache) Put(pdfPath string, pageNum int, scale float64, img image.Image) {
 	if img == nil {

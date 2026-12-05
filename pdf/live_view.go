@@ -22,11 +22,12 @@ func (u *LiveUI) buildTreeLocked() pluginapi.UITree {
 		splitW = defaultRailWidth
 	}
 
-	root := liveNode("pdf.root", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-		Fill:      true,
-		Surface:   "ground",
-		Shortcuts: []string{"Escape", "ArrowLeft", "ArrowRight", "=", "-", "0"},
-	},
+	shortcuts := []string{"Escape", "ArrowLeft", "ArrowRight", "=", "-", "0"}
+	if u.activeTab == "sign" && !u.studio.open {
+		shortcuts = append(shortcuts, "Delete", "Backspace", "L", "Cmd+L", "Ctrl+L", "Ctrl+D", "Cmd+D")
+	}
+
+	rootChildren := []pluginapi.UINode{
 		u.buildTopBarLocked(),
 		liveNode("pdf.main_split", pluginapi.UINodeSplit, pluginapi.UISplitProps{
 			Axis:               "h",
@@ -41,7 +42,16 @@ func (u *LiveUI) buildTreeLocked() pluginapi.UITree {
 			u.buildPreviewPaneLocked(),
 			u.buildRightPanelLocked(),
 		),
-	)
+	}
+	if u.studio.open {
+		rootChildren = append(rootChildren, u.buildStudioDialogLocked())
+	}
+
+	root := liveNode("pdf.root", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+		Fill:      true,
+		Surface:   "ground",
+		Shortcuts: shortcuts,
+	}, rootChildren...)
 	return pluginapi.UITree{Rev: u.rev, Root: root}
 }
 
@@ -56,8 +66,9 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 			Tabs: []pluginapi.SurfaceOption{
 				{Value: "merge", Label: u.t("pdf.tab_merge", "Merge")},
 				{Value: "split", Label: u.t("pdf.tab_split", "Split")},
-				{Value: "images", Label: u.t("pdf.tab_images", "Images to PDF")},
-				{Value: "office", Label: u.t("pdf.tab_office", "Office to PDF")},
+				{Value: "images", Label: u.t("pdf.tab_images", "Images")},
+				{Value: "office", Label: u.t("pdf.tab_office", "Office")},
+				{Value: "sign", Label: u.t("pdf.tab_sign", "Sign")},
 			},
 		}),
 	)
@@ -159,7 +170,9 @@ func (u *LiveUI) buildTopBarLocked() pluginapi.UINode {
 	}
 
 	var rightChildren []pluginapi.UINode
-	if u.running {
+	if u.activeTab == "sign" {
+		rightChildren = append(rightChildren, u.buildSignTopBarActionsLocked()...)
+	} else if u.running {
 		rightChildren = append(rightChildren, liveNode("pdf.cancel", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:   u.t("pdf.btn_cancel", "Cancel"),
 			Variant: "danger",
@@ -261,6 +274,9 @@ func appendChunkedSpacers(out []pluginapi.UINode, prefix string, totalH, width, 
 
 func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 	if len(u.previewPages) == 0 {
+		if u.activeTab == "sign" {
+			return u.buildSignEmptyLocked()
+		}
 		if u.activeTab == "office" && len(u.officeFiles) > 0 {
 			return u.buildOfficePreviewLedgerLocked()
 		}
@@ -419,15 +435,21 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 			}),
 		))
 
+		if u.activeTab == "sign" {
+			canvasChildren = append(canvasChildren, u.buildSignPageOverlaysLocked(pg, z, pw, ph)...)
+		}
+
 		pageNodes = append(pageNodes, liveNode(fmt.Sprintf("page_%d", pg.GlobalPage), pluginapi.UINodeCanvas, pluginapi.UICanvasProps{
-			Width:       pw,
-			Height:      ph,
-			Src:         assetRef,
-			Surface:     "paper",
-			BorderWidth: borderW,
-			BorderToken: borderToken,
-			Shadow:      [2]int{6, 6},
-			Clickable:   true,
+			Width:         pw,
+			Height:        ph,
+			Src:           assetRef,
+			Surface:       "paper",
+			BorderWidth:   borderW,
+			BorderToken:   borderToken,
+			Shadow:        [2]int{6, 6},
+			DropTarget:    u.activeTab == "sign",
+			DropHighlight: u.activeTab == "sign",
+			Clickable:     true,
 		}, canvasChildren...))
 	}
 
@@ -444,6 +466,7 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 		Surface:     "ground",
 		ScrollBoth:  true,
 		TrackScroll: true,
+		Clickable:   u.activeTab == "sign",
 		ScrollTarget: &pluginapi.UIScrollTarget{
 			Y:      scrollY,
 			Seq:    u.scrollSeq,
@@ -649,7 +672,12 @@ func (u *LiveUI) buildRightPanelLocked() pluginapi.UINode {
 				Tooltip:  u.t("pdf.panel_expand", "Expand Panel"),
 			}),
 			liveNode("pdf.rail_ic", pluginapi.UINodeIcon, pluginapi.UIIconProps{
-				Name: "file-text",
+				Name: func() string {
+					if u.activeTab == "sign" {
+						return "signature"
+					}
+					return "file-text"
+				}(),
 				Size: 18,
 				Tone: "accent",
 			}),
@@ -660,6 +688,10 @@ func (u *LiveUI) buildRightPanelLocked() pluginapi.UINode {
 				TabularNums: true,
 			}),
 		)
+	}
+
+	if u.activeTab == "sign" {
+		return u.buildSignRightPanelLocked()
 	}
 
 	var sections []pluginapi.UINode
@@ -762,6 +794,14 @@ func (u *LiveUI) buildStatusBannerLocked() *pluginapi.UINode {
 					ShellPath:   outPath,
 					Height:      28,
 				}))
+				if strings.EqualFold(filepath.Ext(outPath), ".pdf") {
+					actButtons = append(actButtons, liveNode("pdf.handoff_sign", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+						Label:   u.t("pdf.btn_sign_handoff", "Sign PDF"),
+						Variant: "secondary",
+						Icon:    "signature",
+						Height:  28,
+					}))
+				}
 			}
 			children = append(children, liveNode("pdf.result.actions", pluginapi.UINodeRow, pluginapi.UIContainerProps{
 				Gap:  6,

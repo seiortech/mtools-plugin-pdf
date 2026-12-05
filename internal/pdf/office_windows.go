@@ -5,13 +5,23 @@ package pdf
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
+	"github.com/seiortech/mtools-sdk/pluginapi"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+)
+
+var (
+	msOfficeCOMEnvMu        sync.Mutex
+	windowsUserProfileDirFn = resolveWindowsUserProfileDir
 )
 
 const (
@@ -63,6 +73,63 @@ func detectMSOfficeApps() []string {
 	return found
 }
 
+// ensureMSOfficeProfileDirs provisions Desktop, Documents, AppData\Local, and
+// AppData\Roaming under the active user profile so Office COM automation
+// (especially Excel.Workbooks.Open and Word.Documents.Open) works inside an
+// isolated sidecar profile.
+func ensureMSOfficeProfileDirs() error {
+	profileDir := strings.TrimSpace(os.Getenv("USERPROFILE"))
+	if profileDir == "" {
+		profileDir = strings.TrimSpace(os.Getenv("HOME"))
+	}
+	if profileDir == "" {
+		return nil
+	}
+	for _, rel := range []string{
+		"Desktop",
+		"Documents",
+		filepath.Join("AppData", "Local"),
+		filepath.Join("AppData", "Roaming"),
+	} {
+		if err := os.MkdirAll(filepath.Join(profileDir, rel), 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveWindowsUserProfileDir() (string, error) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+		return "", err
+	}
+	defer tok.Close()
+	return tok.GetUserProfileDirectory()
+}
+
+func withMSOfficeUserProfileEnv(log *slog.Logger) func() {
+	msOfficeCOMEnvMu.Lock()
+	orig, hadOrig := os.LookupEnv("USERPROFILE")
+	realProfile, err := windowsUserProfileDirFn()
+	if err == nil && strings.TrimSpace(realProfile) != "" && !strings.EqualFold(strings.TrimSpace(orig), strings.TrimSpace(realProfile)) {
+		if log != nil {
+			log.Debug("temporarily restoring Windows USERPROFILE for Office COM")
+		}
+		_ = os.Setenv("USERPROFILE", realProfile)
+	}
+	if err := ensureMSOfficeProfileDirs(); err != nil && log != nil {
+		log.Warn("failed to prepare Windows Office profile dirs", "err", pluginapi.RedactString(err.Error()))
+	}
+	return func() {
+		if hadOrig {
+			_ = os.Setenv("USERPROFILE", orig)
+		} else {
+			_ = os.Unsetenv("USERPROFILE")
+		}
+		msOfficeCOMEnvMu.Unlock()
+	}
+}
+
 func convertWithMSOffice(ctx context.Context, inAbs, outPDF string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -72,6 +139,11 @@ func convertWithMSOffice(ctx context.Context, inAbs, outPDF string) error {
 	if appName == "" {
 		return fmt.Errorf("%w: Microsoft Office cannot convert %s", ErrUnsupportedFormat, ext)
 	}
+
+	log := pluginapi.LoggerFromContext(ctx).With("component", "office", "engine", "msoffice")
+	restoreEnv := withMSOfficeUserProfileEnv(log)
+	defer restoreEnv()
+	log.Debug("starting Microsoft Office COM conversion", "app", appName, "file", filepath.Base(inAbs))
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -102,6 +174,9 @@ func convertWithMSOffice(ctx context.Context, inAbs, outPDF string) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case err := <-errCh:
+		if err != nil && ctx.Err() == nil {
+			log.Error("Microsoft Office COM conversion failed", "app", appName, "file", filepath.Base(inAbs), "err", pluginapi.RedactString(err.Error()))
+		}
 		return err
 	}
 }
