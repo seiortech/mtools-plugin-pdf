@@ -329,22 +329,7 @@ func TestVaultSecurityAndDeleteGuards(t *testing.T) {
 	}
 }
 
-func TestPDFiumConfigAndPoolRecoveryAndCacheKey(t *testing.T) {
-	cfg := buildPDFiumWebAssemblyConfig([]byte{0x00, 'a', 's', 'm'}, nil)
-	if !cfg.ReuseWorkers {
-		t.Fatal("expected ReuseWorkers=true")
-	}
-	if cfg.FSConfig == nil {
-		t.Fatal("expected non-nil empty FSConfig")
-	}
-
-	r := NewPDFiumRenderer()
-	r.poolErr = errors.New("stale error")
-	r.Configure(RendererConfig{WASMPath: ""})
-	if r.poolErr != nil {
-		t.Fatal("expected Configure to clear poolErr even when cfg matches")
-	}
-
+func TestPageCacheKeyInvalidatesOnFileChange(t *testing.T) {
 	// PageCacheKey invalidates when file changes
 	p := filepath.Join(t.TempDir(), "a.pdf")
 	_ = os.WriteFile(p, []byte("v1"), 0o644)

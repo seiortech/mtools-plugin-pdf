@@ -127,3 +127,20 @@ func TestPDFiumRendererCheckEngine(t *testing.T) {
 		}
 	}
 }
+
+func TestPDFiumConfigAndPoolRecovery(t *testing.T) {
+	cfg := buildPDFiumWebAssemblyConfig([]byte{0x00, 'a', 's', 'm'}, nil)
+	if !cfg.ReuseWorkers {
+		t.Fatal("expected ReuseWorkers=true")
+	}
+	if cfg.FSConfig == nil {
+		t.Fatal("expected non-nil empty FSConfig")
+	}
+
+	r := NewPDFiumRenderer()
+	r.poolErr = errors.New("stale error")
+	r.Configure(RendererConfig{WASMPath: ""})
+	if r.poolErr != nil {
+		t.Fatal("expected Configure to clear poolErr even when cfg matches")
+	}
+}
