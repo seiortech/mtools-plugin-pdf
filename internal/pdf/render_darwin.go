@@ -37,6 +37,8 @@ var (
 	cgDataProviderCreateWithFilename func(filename string) uintptr
 	cgDataProviderCreateWithData     func(info unsafe.Pointer, data unsafe.Pointer, size uintptr, releaseData unsafe.Pointer) uintptr
 	cgPDFDocumentCreateWithProvider  func(provider uintptr) uintptr
+	cgPDFDocumentIsEncrypted         func(doc uintptr) bool
+	cgPDFDocumentIsUnlocked          func(doc uintptr) bool
 	cgPDFDocumentGetNumberOfPages    func(doc uintptr) uintptr
 	cgPDFDocumentGetPage             func(doc uintptr, pageNum uintptr) uintptr
 	cgPDFPageGetBoxRect              func(page uintptr, box int32) cgRect
@@ -85,6 +87,8 @@ func initCoreGraphics() error {
 		purego.RegisterLibFunc(&cgDataProviderCreateWithFilename, cgLib, "CGDataProviderCreateWithFilename")
 		purego.RegisterLibFunc(&cgDataProviderCreateWithData, cgLib, "CGDataProviderCreateWithData")
 		purego.RegisterLibFunc(&cgPDFDocumentCreateWithProvider, cgLib, "CGPDFDocumentCreateWithProvider")
+		purego.RegisterLibFunc(&cgPDFDocumentIsEncrypted, cgLib, "CGPDFDocumentIsEncrypted")
+		purego.RegisterLibFunc(&cgPDFDocumentIsUnlocked, cgLib, "CGPDFDocumentIsUnlocked")
 		purego.RegisterLibFunc(&cgPDFDocumentGetNumberOfPages, cgLib, "CGPDFDocumentGetNumberOfPages")
 		purego.RegisterLibFunc(&cgPDFDocumentGetPage, cgLib, "CGPDFDocumentGetPage")
 		purego.RegisterLibFunc(&cgPDFPageGetBoxRect, cgLib, "CGPDFPageGetBoxRect")
@@ -143,6 +147,11 @@ func openCGDoc(pdfPath string) (doc uintptr, cleanup func(), err error) {
 	if cgDataProviderCreateWithFilename != nil {
 		if provider := cgDataProviderCreateWithFilename(pdfPath); provider != 0 {
 			if d := cgPDFDocumentCreateWithProvider(provider); d != 0 {
+				if cgPDFDocumentIsEncrypted != nil && cgPDFDocumentIsUnlocked != nil && cgPDFDocumentIsEncrypted(d) && !cgPDFDocumentIsUnlocked(d) {
+					cgPDFDocumentRelease(d)
+					cgDataProviderRelease(provider)
+					return 0, nil, ErrPasswordRequired
+				}
 				return d, func() {
 					cgPDFDocumentRelease(d)
 					cgDataProviderRelease(provider)
@@ -173,6 +182,12 @@ func openCGDoc(pdfPath string) (doc uintptr, cleanup func(), err error) {
 		cgDataProviderRelease(provider)
 		runtime.KeepAlive(data)
 		return 0, nil, fmt.Errorf("failed to create CoreGraphics pdf document")
+	}
+	if cgPDFDocumentIsEncrypted != nil && cgPDFDocumentIsUnlocked != nil && cgPDFDocumentIsEncrypted(d) && !cgPDFDocumentIsUnlocked(d) {
+		cgPDFDocumentRelease(d)
+		cgDataProviderRelease(provider)
+		runtime.KeepAlive(data)
+		return 0, nil, ErrPasswordRequired
 	}
 	return d, func() {
 		cgPDFDocumentRelease(d)
@@ -206,6 +221,9 @@ func (r *DarwinCoreGraphicsRenderer) PageCount(ctx context.Context, pdfPath stri
 
 	doc, cleanup, err := openCGDoc(pdfPath)
 	if err != nil {
+		if errors.Is(err, ErrPasswordRequired) {
+			return 0, err
+		}
 		return r.fallback.PageCount(ctx, pdfPath)
 	}
 	defer cleanup()
@@ -213,30 +231,21 @@ func (r *DarwinCoreGraphicsRenderer) PageCount(ctx context.Context, pdfPath stri
 	return int(cgPDFDocumentGetNumberOfPages(doc)), nil
 }
 
-// AllPageDimensions returns all page visual dimensions in points in a single parse pass.
+// AllPageDimensions returns all page visual CropBox (fallback MediaBox) dimensions in points in a single parse pass.
 func (r *DarwinCoreGraphicsRenderer) AllPageDimensions(ctx context.Context, pdfPath string) ([]PageDim, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if f, err := os.Open(pdfPath); err == nil {
-		dims, dimErr := api.PageDims(ctx, f, model.NewStatelessConfiguration())
-		_ = f.Close()
-		if dimErr == nil && len(dims) > 0 {
-			out := make([]PageDim, len(dims))
-			for i, d := range dims {
-				out[i] = PageDim{Width: d.Width, Height: d.Height}
-			}
-			return out, nil
-		}
-	}
-
 	if err := initCoreGraphics(); err != nil {
 		return AllPageDimensions(ctx, r.fallback, pdfPath)
 	}
 
 	doc, cleanup, err := openCGDoc(pdfPath)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, ErrPasswordRequired) {
+			return nil, err
+		}
+		return AllPageDimensions(ctx, r.fallback, pdfPath)
 	}
 	defer cleanup()
 
@@ -260,17 +269,34 @@ func (r *DarwinCoreGraphicsRenderer) AllPageDimensions(ctx context.Context, pdfP
 }
 
 func (r *DarwinCoreGraphicsRenderer) PageDimensions(ctx context.Context, pdfPath string, pageNum int) (float64, float64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	if pageNum < 1 {
 		return 0, 0, ErrPageOutOfRange
 	}
-	dims, err := r.AllPageDimensions(ctx, pdfPath)
-	if err != nil {
-		return 0, 0, err
+	if err := initCoreGraphics(); err != nil {
+		return r.fallback.PageDimensions(ctx, pdfPath, pageNum)
 	}
-	if pageNum > len(dims) {
+	doc, cleanup, err := openCGDoc(pdfPath)
+	if err != nil {
+		if errors.Is(err, ErrPasswordRequired) {
+			return 0, 0, err
+		}
+		return r.fallback.PageDimensions(ctx, pdfPath, pageNum)
+	}
+	defer cleanup()
+
+	total := int(cgPDFDocumentGetNumberOfPages(doc))
+	if pageNum > total {
 		return 0, 0, ErrPageOutOfRange
 	}
-	return dims[pageNum-1].Width, dims[pageNum-1].Height, nil
+	page := cgPDFDocumentGetPage(doc, uintptr(pageNum))
+	if page == 0 {
+		return 0, 0, fmt.Errorf("failed to get page %d", pageNum)
+	}
+	_, _, visW, visH := cgPageVisualBox(page)
+	return visW, visH, nil
 }
 
 func (r *DarwinCoreGraphicsRenderer) RenderPage(ctx context.Context, pdfPath string, pageNum int, scale float64) (image.Image, error) {

@@ -7,25 +7,32 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 const MaxSavedSignatures = 10
 
 const (
-	maxLegacyIndexBytes = 1 << 20  // 1 MiB
-	maxLegacyPNGBytes   = 16 << 20 // 16 MiB
+	maxLegacyIndexBytes = 1 << 20    // 1 MiB
+	maxLegacyPNGBytes   = 16 << 20   // 16 MiB
+	maxVaultImagePixels = 16_000_000 // 16 MP cap on decoded PNG
 )
 
 var (
 	ErrVaultFull         = errors.New("maximum of 10 saved signatures reached")
 	ErrSignatureNotFound = errors.New("signature not found")
 	ErrEmptySignature    = errors.New("empty signature image data")
+	ErrInvalidVaultPNG   = errors.New("invalid or oversized signature PNG data")
 )
+
+var pngMagicHeader = []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
 
 // SignatureItem represents metadata for one saved signature in the local vault.
 type SignatureItem struct {
@@ -53,8 +60,53 @@ func NewSignatureVault(dataDir string) *SignatureVault {
 		dir:     sigDir,
 		fileMap: make(map[string]string),
 	}
-	_ = v.loadIndex()
+	if err := v.loadIndex(); err != nil {
+		pluginapi.DefaultLogger().With("component", "vault").Warn("failed to load signature vault index", "err", pluginapi.RedactString(err.Error()))
+	}
 	return v
+}
+
+func validateVaultPNGBytes(data []byte) error {
+	if len(data) == 0 {
+		return ErrEmptySignature
+	}
+	if len(data) > maxLegacyPNGBytes || len(data) < len(pngMagicHeader) || !bytes.Equal(data[:len(pngMagicHeader)], pngMagicHeader) {
+		return ErrInvalidVaultPNG
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return ErrInvalidVaultPNG
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > maxVaultImagePixels {
+		return ErrInvalidVaultPNG
+	}
+	return nil
+}
+
+func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular file")
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d byte limit", maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d byte limit", maxBytes)
+	}
+	return data, nil
 }
 
 func (v *SignatureVault) indexPath() string {
@@ -91,7 +143,7 @@ func (v *SignatureVault) loadIndex() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	data, err := os.ReadFile(v.indexPath())
+	data, err := readRegularFileBounded(v.indexPath(), maxLegacyIndexBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			v.items = []SignatureItem{}
@@ -105,14 +157,19 @@ func (v *SignatureVault) loadIndex() error {
 		return err
 	}
 
-	valid := make([]SignatureItem, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	valid := make([]SignatureItem, 0, min(len(items), MaxSavedSignatures))
 	v.fileMap = make(map[string]string)
 	for _, it := range items {
-		if !isValidSignatureID(it.ID) {
+		if len(valid) >= MaxSavedSignatures {
+			break
+		}
+		if !isValidSignatureID(it.ID) || seen[it.ID] {
 			continue
 		}
+		seen[it.ID] = true
 		p := v.signaturePath(it.ID)
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() && fi.Size() > 0 && fi.Size() <= maxLegacyPNGBytes {
 			valid = append(valid, it)
 			v.fileMap[it.ID] = p
 		}
@@ -126,11 +183,33 @@ func (v *SignatureVault) saveIndexLocked() error {
 	if err != nil {
 		return err
 	}
-	tmpFile := filepath.Join(v.dir, "index.tmp.json")
-	if err := os.WriteFile(tmpFile, data, 0600); err != nil {
+	tmpFile, err := os.CreateTemp(v.dir, "index-*.tmp.json")
+	if err != nil {
 		return err
 	}
-	return replaceFileAtomic(tmpFile, v.indexPath())
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := replaceFileAtomic(tmpPath, v.indexPath()); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // MigrateLegacyVaultIfEmpty performs a one-time best-effort copy of saved signatures
@@ -147,27 +226,26 @@ func (v *SignatureVault) MigrateLegacyVaultIfEmpty(legacySignaturesDir string) (
 	if len(v.items) > 0 {
 		return 0, nil
 	}
-	if _, err := os.Stat(v.indexPath()); err == nil {
+	if _, err := os.Lstat(v.indexPath()); err == nil {
 		return 0, nil
 	}
-	if filepath.Clean(legacySignaturesDir) == filepath.Clean(v.dir) {
+	absLeg, errLeg := filepath.Abs(legacySignaturesDir)
+	absCur, errCur := filepath.Abs(v.dir)
+	if errLeg == nil && errCur == nil && strings.EqualFold(filepath.Clean(absLeg), filepath.Clean(absCur)) {
 		return 0, nil
+	}
+	if fi1, err1 := os.Stat(legacySignaturesDir); err1 == nil {
+		if fi2, err2 := os.Stat(v.dir); err2 == nil && os.SameFile(fi1, fi2) {
+			return 0, nil
+		}
 	}
 
 	legacyIndex := filepath.Join(legacySignaturesDir, "index.json")
-	idxInfo, err := os.Lstat(legacyIndex)
+	data, err := readRegularFileBounded(legacyIndex, maxLegacyIndexBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, nil
 		}
-		return 0, err
-	}
-	if idxInfo.Mode()&os.ModeSymlink != 0 || idxInfo.IsDir() || idxInfo.Size() > maxLegacyIndexBytes {
-		return 0, nil
-	}
-
-	data, err := os.ReadFile(legacyIndex)
-	if err != nil {
 		return 0, err
 	}
 
@@ -191,17 +269,20 @@ func (v *SignatureVault) MigrateLegacyVaultIfEmpty(legacySignaturesDir string) (
 		seen[it.ID] = true
 
 		srcPNG := filepath.Join(legacySignaturesDir, it.ID+".png")
-		fi, err := os.Lstat(srcPNG)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() || fi.Size() <= 0 || fi.Size() > maxLegacyPNGBytes {
-			continue
-		}
-		pngBytes, err := os.ReadFile(srcPNG)
-		if err != nil || len(pngBytes) == 0 {
+		pngBytes, err := readRegularFileBounded(srcPNG, maxLegacyPNGBytes)
+		if err != nil || validateVaultPNGBytes(pngBytes) != nil {
 			continue
 		}
 
-		tmpPNG := filepath.Join(v.dir, fmt.Sprintf(".tmp_mig_%s.png", it.ID))
-		if err := os.WriteFile(tmpPNG, pngBytes, 0600); err != nil {
+		tmpFile, err := os.CreateTemp(v.dir, ".tmp_mig_*.png")
+		if err != nil {
+			continue
+		}
+		tmpPNG := tmpFile.Name()
+		_, wErr := tmpFile.Write(pngBytes)
+		cErr := tmpFile.Close()
+		if wErr != nil || cErr != nil {
+			_ = os.Remove(tmpPNG)
 			continue
 		}
 		dstPNG := v.signaturePath(it.ID)
@@ -257,8 +338,11 @@ func (v *SignatureVault) Get(id string) (SignatureItem, []byte, error) {
 			if !ok {
 				p = v.signaturePath(id)
 			}
-			data, err := os.ReadFile(p)
+			data, err := readRegularFileBounded(p, maxLegacyPNGBytes)
 			if err != nil {
+				return SignatureItem{}, nil, err
+			}
+			if err := validateVaultPNGBytes(data); err != nil {
 				return SignatureItem{}, nil, err
 			}
 			return it, data, nil
@@ -269,8 +353,8 @@ func (v *SignatureVault) Get(id string) (SignatureItem, []byte, error) {
 
 // Save stores a new PNG signature into the vault. Enforces the max 10 limit.
 func (v *SignatureVault) Save(name string, sourceKind string, width, height int, pngBytes []byte) (SignatureItem, error) {
-	if len(pngBytes) == 0 {
-		return SignatureItem{}, ErrEmptySignature
+	if err := validateVaultPNGBytes(pngBytes); err != nil {
+		return SignatureItem{}, err
 	}
 
 	v.mu.Lock()
@@ -298,16 +382,30 @@ func (v *SignatureVault) Save(name string, sourceKind string, width, height int,
 		CreatedAt:  time.Now(),
 	}
 
-	tmpPNG := filepath.Join(v.dir, fmt.Sprintf(".tmp_%s.png", id))
-	if err := os.WriteFile(tmpPNG, pngBytes, 0600); err != nil {
+	tmpFile, err := os.CreateTemp(v.dir, ".tmp_sig_*.png")
+	if err != nil {
+		return SignatureItem{}, err
+	}
+	tmpPNG := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPNG)
+		}
+	}()
+	if _, err := tmpFile.Write(pngBytes); err != nil {
+		_ = tmpFile.Close()
+		return SignatureItem{}, err
+	}
+	if err := tmpFile.Close(); err != nil {
 		return SignatureItem{}, err
 	}
 
 	finalPNG := v.signaturePath(id)
 	if err := replaceFileAtomic(tmpPNG, finalPNG); err != nil {
-		_ = os.Remove(tmpPNG)
 		return SignatureItem{}, err
 	}
+	cleanupTmp = false
 
 	// Insert newest first
 	v.items = append([]SignatureItem{item}, v.items...)
@@ -361,13 +459,27 @@ func (v *SignatureVault) Delete(id string) error {
 		return ErrSignatureNotFound
 	}
 
-	v.items = append(v.items[:idx], v.items[idx+1:]...)
-	pngPath := v.fileMap[id]
+	removedItem := v.items[idx]
+	prevItems := make([]SignatureItem, len(v.items))
+	copy(prevItems, v.items)
+	pngPath, hadPath := v.fileMap[id]
 	if pngPath == "" {
 		pngPath = v.signaturePath(id)
 	}
-	delete(v.fileMap, id)
-	_ = os.Remove(pngPath)
 
-	return v.saveIndexLocked()
+	v.items = append(v.items[:idx], v.items[idx+1:]...)
+	delete(v.fileMap, id)
+
+	if err := v.saveIndexLocked(); err != nil {
+		v.items = prevItems
+		if hadPath {
+			v.fileMap[id] = pngPath
+		} else {
+			v.fileMap[id] = v.signaturePath(removedItem.ID)
+		}
+		return err
+	}
+
+	_ = os.Remove(pngPath)
+	return nil
 }

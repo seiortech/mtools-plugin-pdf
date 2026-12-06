@@ -7,6 +7,8 @@ import (
 	"image/draw"
 	"image/png"
 	"math"
+
+	xdraw "golang.org/x/image/draw"
 )
 
 // InkColorMode defines how ink color is rendered during background removal or drawing.
@@ -97,21 +99,17 @@ func inkRGBForRemoveBG(mode InkColorMode) (uint8, uint8, uint8, bool) {
 	}
 }
 
-// RemoveBackground strips white/light paper background from an image,
-// converting the paper to transparent alpha while keeping or recoloring ink strokes.
-func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
-	bounds := src.Bounds()
-	srcW := bounds.Dx()
-	srcH := bounds.Dy()
-	if srcW <= 0 || srcH <= 0 {
-		return image.NewNRGBA(image.Rect(0, 0, 1, 1))
+func clampCropRect(crop NormalizedRect, srcW, srcH int) (int, int, int, int) {
+	if math.IsNaN(crop.X) || math.IsInf(crop.X, 0) ||
+		math.IsNaN(crop.Y) || math.IsInf(crop.Y, 0) ||
+		math.IsNaN(crop.W) || math.IsInf(crop.W, 0) ||
+		math.IsNaN(crop.H) || math.IsInf(crop.H, 0) {
+		return 0, 0, srcW, srcH
 	}
-
-	cropX := int(opts.Crop.X * float64(srcW))
-	cropY := int(opts.Crop.Y * float64(srcH))
-	cropW := int(opts.Crop.W * float64(srcW))
-	cropH := int(opts.Crop.H * float64(srcH))
-
+	cropX := max(0, int(crop.X*float64(srcW)))
+	cropY := max(0, int(crop.Y*float64(srcH)))
+	cropW := int(crop.W * float64(srcW))
+	cropH := int(crop.H * float64(srcH))
 	if cropW <= 0 || cropX >= srcW {
 		cropX, cropW = 0, srcW
 	}
@@ -124,6 +122,23 @@ func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
 	if cropY+cropH > srcH {
 		cropH = srcH - cropY
 	}
+	return cropX, cropY, cropW, cropH
+}
+
+// RemoveBackground strips white/light paper background from an image,
+// converting the paper to transparent alpha while keeping or recoloring ink strokes.
+func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
+	if src == nil {
+		return image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	}
+	bounds := src.Bounds()
+	srcW := bounds.Dx()
+	srcH := bounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	}
+
+	cropX, cropY, cropW, cropH := clampCropRect(opts.Crop, srcW, srcH)
 
 	dst := image.NewNRGBA(image.Rect(0, 0, cropW, cropH))
 
@@ -155,7 +170,8 @@ func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
 				r, g, b := s.Pix[so], s.Pix[so+1], s.Pix[so+2]
 				lumIdx := (306*int(r) + 601*int(g) + 117*int(b) + 127) / 255
 				alphaByte := lut[lumIdx]
-				if alphaByte == 0 {
+				outAlpha := uint8((int(alphaByte)*int(a) + 127) / 255)
+				if outAlpha == 0 {
 					continue
 				}
 				do := dstRow + x*4
@@ -168,7 +184,7 @@ func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
 					dst.Pix[do+1] = g
 					dst.Pix[do+2] = b
 				}
-				dst.Pix[do+3] = alphaByte
+				dst.Pix[do+3] = outAlpha
 			}
 		}
 
@@ -191,7 +207,8 @@ func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
 				}
 				lumIdx := (306*int(r) + 601*int(g) + 117*int(b) + 127) / 255
 				alphaByte := lut[lumIdx]
-				if alphaByte == 0 {
+				outAlpha := uint8((int(alphaByte)*int(a) + 127) / 255)
+				if outAlpha == 0 {
 					continue
 				}
 				do := dstRow + x*4
@@ -204,7 +221,7 @@ func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
 					dst.Pix[do+1] = g
 					dst.Pix[do+2] = b
 				}
-				dst.Pix[do+3] = alphaByte
+				dst.Pix[do+3] = outAlpha
 			}
 		}
 
@@ -256,7 +273,8 @@ func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
 				b8 := uint8(min((b*255+a/2)/a, 255))
 				lumIdx := (306*int(r8) + 601*int(g8) + 117*int(b8) + 127) / 255
 				alphaByte := lut[lumIdx]
-				if alphaByte == 0 {
+				outAlpha := uint8((int(alphaByte)*int(a>>8) + 127) / 255)
+				if outAlpha == 0 {
 					continue
 				}
 				do := dstRow + x*4
@@ -269,7 +287,7 @@ func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
 					dst.Pix[do+1] = g8
 					dst.Pix[do+2] = b8
 				}
-				dst.Pix[do+3] = alphaByte
+				dst.Pix[do+3] = outAlpha
 			}
 		}
 	}
@@ -282,6 +300,9 @@ func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
 
 // AutoTrimAlphaBounds crops away transparent borders from an NRGBA image.
 func AutoTrimAlphaBounds(src *image.NRGBA, alphaMin uint8) *image.NRGBA {
+	if src == nil {
+		return image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	}
 	bounds := src.Bounds()
 	w := bounds.Dx()
 	h := bounds.Dy()
@@ -372,6 +393,9 @@ func RenderStrokesToImage(w, h int, strokes []Stroke) *image.NRGBA {
 }
 
 func drawFilledCircle(img *image.NRGBA, cx, cy, r float64, c color.RGBA, eraser bool) {
+	if img == nil || math.IsNaN(cx) || math.IsInf(cx, 0) || math.IsNaN(cy) || math.IsInf(cy, 0) || math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 {
+		return
+	}
 	bounds := img.Bounds()
 	minX := max(bounds.Min.X, int(math.Floor(cx-r)))
 	maxX := min(bounds.Max.X-1, int(math.Ceil(cx+r)))
@@ -382,9 +406,35 @@ func drawFilledCircle(img *image.NRGBA, cx, cy, r float64, c color.RGBA, eraser 
 	}
 
 	r2 := r * r
-	cr, cg, cb, ca := c.R, c.G, c.B, c.A
 	if eraser {
-		cr, cg, cb, ca = 0, 0, 0, 0
+		for y := minY; y <= maxY; y++ {
+			dy := float64(y) - cy
+			dy2 := dy * dy
+			rowOff := img.PixOffset(0, y)
+			for x := minX; x <= maxX; x++ {
+				dx := float64(x) - cx
+				if dx*dx+dy2 <= r2 {
+					off := rowOff + x*4
+					img.Pix[off] = 0
+					img.Pix[off+1] = 0
+					img.Pix[off+2] = 0
+					img.Pix[off+3] = 0
+				}
+			}
+		}
+		return
+	}
+
+	// Un-premultiply color.RGBA to straight alpha for NRGBA storage.
+	sr, sg, sb, sa := c.R, c.G, c.B, c.A
+	if sa == 0 {
+		return
+	}
+	if sa < 255 {
+		ai := int(sa)
+		sr = uint8(min((int(sr)*255+ai/2)/ai, 255))
+		sg = uint8(min((int(sg)*255+ai/2)/ai, 255))
+		sb = uint8(min((int(sb)*255+ai/2)/ai, 255))
 	}
 
 	for y := minY; y <= maxY; y++ {
@@ -395,21 +445,85 @@ func drawFilledCircle(img *image.NRGBA, cx, cy, r float64, c color.RGBA, eraser 
 			dx := float64(x) - cx
 			if dx*dx+dy2 <= r2 {
 				off := rowOff + x*4
-				img.Pix[off] = cr
-				img.Pix[off+1] = cg
-				img.Pix[off+2] = cb
-				img.Pix[off+3] = ca
+				if sa == 255 {
+					img.Pix[off] = sr
+					img.Pix[off+1] = sg
+					img.Pix[off+2] = sb
+					img.Pix[off+3] = 255
+				} else {
+					da := img.Pix[off+3]
+					if da == 0 {
+						img.Pix[off] = sr
+						img.Pix[off+1] = sg
+						img.Pix[off+2] = sb
+						img.Pix[off+3] = sa
+					} else {
+						invSA := 255 - int(sa)
+						outA := int(sa) + (int(da)*invSA+127)/255
+						if outA > 0 {
+							img.Pix[off] = uint8(min((int(sr)*int(sa)+int(img.Pix[off])*int(da)*invSA/255+outA/2)/outA, 255))
+							img.Pix[off+1] = uint8(min((int(sg)*int(sa)+int(img.Pix[off+1])*int(da)*invSA/255+outA/2)/outA, 255))
+							img.Pix[off+2] = uint8(min((int(sb)*int(sa)+int(img.Pix[off+2])*int(da)*invSA/255+outA/2)/outA, 255))
+							img.Pix[off+3] = uint8(min(outA, 255))
+						}
+					}
+				}
 			}
 		}
 	}
 }
 
 func drawThickLine(img *image.NRGBA, x0, y0, x1, y1, r float64, c color.RGBA, eraser bool) {
+	if img == nil || math.IsNaN(x0) || math.IsInf(x0, 0) || math.IsNaN(y0) || math.IsInf(y0, 0) ||
+		math.IsNaN(x1) || math.IsInf(x1, 0) || math.IsNaN(y1) || math.IsInf(y1, 0) ||
+		math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 {
+		return
+	}
+	b := img.Bounds()
+	pad := math.Ceil(r) + 1
+	minX := float64(b.Min.X) - pad
+	maxX := float64(b.Max.X) + pad
+	minY := float64(b.Min.Y) - pad
+	maxY := float64(b.Max.Y) + pad
+	// Liang-Barsky clip to expanded image bounds to prevent unbounded CPU loops on huge coordinates.
 	dx := x1 - x0
 	dy := y1 - y0
-	dist := math.Hypot(dx, dy)
+	t0, t1 := 0.0, 1.0
+	clipEdge := func(p, q float64) bool {
+		if p == 0 {
+			return q >= 0
+		}
+		t := q / p
+		if p < 0 {
+			if t > t1 {
+				return false
+			}
+			if t > t0 {
+				t0 = t
+			}
+		} else {
+			if t < t0 {
+				return false
+			}
+			if t < t1 {
+				t1 = t
+			}
+		}
+		return true
+	}
+	if !clipEdge(-dx, x0-minX) || !clipEdge(dx, maxX-x0) || !clipEdge(-dy, y0-minY) || !clipEdge(dy, maxY-y0) {
+		return
+	}
+	cx0 := x0 + t0*dx
+	cy0 := y0 + t0*dy
+	cx1 := x0 + t1*dx
+	cy1 := y0 + t1*dy
+
+	cdx := cx1 - cx0
+	cdy := cy1 - cy0
+	dist := math.Hypot(cdx, cdy)
 	if dist == 0 {
-		drawFilledCircle(img, x0, y0, r, c, eraser)
+		drawFilledCircle(img, cx0, cy0, r, c, eraser)
 		return
 	}
 
@@ -417,9 +531,7 @@ func drawThickLine(img *image.NRGBA, x0, y0, x1, y1, r float64, c color.RGBA, er
 	steps := int(math.Ceil(dist / step))
 	for i := 0; i <= steps; i++ {
 		t := float64(i) / float64(steps)
-		cx := x0 + t*dx
-		cy := y0 + t*dy
-		drawFilledCircle(img, cx, cy, r, c, eraser)
+		drawFilledCircle(img, cx0+t*cdx, cy0+t*cdy, r, c, eraser)
 	}
 }
 
@@ -441,6 +553,9 @@ func DefaultPlacementRenderOptions() PlacementRenderOptions {
 // RenderPlacementImage pre-renders the signature with sub-crop, rotation, and opacity
 // into a straight-alpha transparent NRGBA image.
 func RenderPlacementImage(src image.Image, opts PlacementRenderOptions) *image.NRGBA {
+	if src == nil {
+		return image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	}
 	bounds := src.Bounds()
 	srcW := bounds.Dx()
 	srcH := bounds.Dy()
@@ -448,23 +563,7 @@ func RenderPlacementImage(src image.Image, opts PlacementRenderOptions) *image.N
 		return image.NewNRGBA(image.Rect(0, 0, 1, 1))
 	}
 
-	cropX := int(opts.Crop.X * float64(srcW))
-	cropY := int(opts.Crop.Y * float64(srcH))
-	cropW := int(opts.Crop.W * float64(srcW))
-	cropH := int(opts.Crop.H * float64(srcH))
-
-	if cropW <= 0 || cropX >= srcW {
-		cropX, cropW = 0, srcW
-	}
-	if cropH <= 0 || cropY >= srcH {
-		cropY, cropH = 0, srcH
-	}
-	if cropX+cropW > srcW {
-		cropW = srcW - cropX
-	}
-	if cropY+cropH > srcH {
-		cropH = srcH - cropY
-	}
+	cropX, cropY, cropW, cropH := clampCropRect(opts.Crop, srcW, srcH)
 
 	opacity := opts.Opacity
 	if opacity < 0 {
@@ -627,6 +726,9 @@ func RenderPlacementImage(src image.Image, opts PlacementRenderOptions) *image.N
 
 // RecolorSignature tints non-transparent pixels of an image according to InkColorMode.
 func RecolorSignature(src image.Image, mode InkColorMode) *image.NRGBA {
+	if src == nil {
+		return image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	}
 	bounds := src.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
@@ -732,7 +834,7 @@ func EncodeFastPNGToBytes(img image.Image) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// DownscaleToMaxDim returns a bilinear-sampled image whose largest side is at most maxDim.
+// DownscaleToMaxDim returns a bilinear/area-filtered image whose largest side is at most maxDim.
 func DownscaleToMaxDim(src image.Image, maxDim int) image.Image {
 	if src == nil || maxDim <= 0 {
 		return src
@@ -742,24 +844,11 @@ func DownscaleToMaxDim(src image.Image, maxDim int) image.Image {
 	if w <= 0 || h <= 0 || (w <= maxDim && h <= maxDim) {
 		return src
 	}
-	nrgba := toNRGBA(src)
 	scale := float64(maxDim) / float64(max(w, h))
 	nw := max(int(math.Round(float64(w)*scale)), 1)
 	nh := max(int(math.Round(float64(h)*scale)), 1)
 	dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
-	for y := 0; y < nh; y++ {
-		sy := (float64(y)+0.5)*float64(h)/float64(nh) - 0.5
-		dstRow := y * dst.Stride
-		for x := 0; x < nw; x++ {
-			sx := (float64(x)+0.5)*float64(w)/float64(nw) - 0.5
-			c := sampleNRGBABilinear(nrgba, sx, sy)
-			do := dstRow + x*4
-			dst.Pix[do] = c.R
-			dst.Pix[do+1] = c.G
-			dst.Pix[do+2] = c.B
-			dst.Pix[do+3] = c.A
-		}
-	}
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, b, xdraw.Over, nil)
 	return dst
 }
 

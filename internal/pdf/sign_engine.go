@@ -13,16 +13,20 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 var (
 	ErrNoSignatures      = errors.New("no signature placements provided")
 	ErrInvalidPageNum    = errors.New("signature placed on invalid page number")
 	ErrZeroSizeSignature = errors.New("signature dimensions must be greater than zero")
+	ErrInvalidPlacement  = errors.New("signature placement coordinates must be finite numbers")
 )
 
 // PlacedSignature defines a signature positioned on a specific PDF page.
@@ -65,7 +69,7 @@ func imageIdentityPtr(img image.Image) (uintptr, bool) {
 // Identical signature visuals are processed once and embedded as a single shared PDF Image XObject.
 // All operations use stateless pdfcpu configuration and stage writes atomically.
 func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, msg string)) error {
-	if req.InFile == "" || req.OutFile == "" {
+	if strings.TrimSpace(req.InFile) == "" || strings.TrimSpace(req.OutFile) == "" {
 		return ErrEmptyInput
 	}
 	if len(req.Signatures) == 0 {
@@ -75,6 +79,10 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 		return err
 	}
 
+	log := pluginapi.LoggerFromContext(ctx).With("component", "sign")
+	start := time.Now()
+	log.Info("signing started", "file", filepath.Base(req.InFile), "placements", len(req.Signatures))
+
 	if progress != nil {
 		progress(0.05, "Reading PDF layout...")
 	}
@@ -83,11 +91,20 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 	if err != nil {
 		return fmt.Errorf("open input pdf: %w", err)
 	}
-	defer f.Close()
+	inClosed := false
+	defer func() {
+		if !inClosed {
+			_ = f.Close()
+		}
+	}()
 
 	conf := model.NewStatelessConfiguration()
 	pdfCtx, err := api.ReadAndValidate(ctx, f, conf)
 	if err != nil {
+		if isPDFPasswordErr(err) {
+			return fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+		}
+		log.Error("failed to read input pdf", "file", filepath.Base(req.InFile), "err", pluginapi.RedactString(err.Error()))
 		return fmt.Errorf("read pdf context: %w", err)
 	}
 	pageDims, err := pdfCtx.PageDims(ctx)
@@ -134,6 +151,10 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 		}
 		if sig.Page < 1 || sig.Page > len(pageDims) {
 			return fmt.Errorf("%w: page %d (total %d)", ErrInvalidPageNum, sig.Page, len(pageDims))
+		}
+		if !isFiniteFloat(sig.X) || !isFiniteFloat(sig.Y) || !isFiniteFloat(sig.Width) || !isFiniteFloat(sig.Height) ||
+			!isFiniteFloat(sig.Rotation) || !isFiniteFloat(sig.Opacity) {
+			return ErrInvalidPlacement
 		}
 		if sig.Width <= 0 || sig.Height <= 0 {
 			return ErrZeroSizeSignature
@@ -194,7 +215,8 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 			}
 
 			var buf bytes.Buffer
-			if err := png.Encode(&buf, compImg); err != nil {
+			enc := png.Encoder{CompressionLevel: png.NoCompression}
+			if err := enc.Encode(&buf, compImg); err != nil {
 				return fmt.Errorf("encode placement image: %w", err)
 			}
 			rawPNG := buf.Bytes()
@@ -271,6 +293,7 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 			vp = types.RectForDim(dim.Width, dim.Height)
 		}
 
+		origLL := vp.LL
 		pageRot := ((attrs.Rotate % 360) + 360) % 360
 		if pageRot != 0 {
 			if pageRot == 90 || pageRot == 270 {
@@ -279,10 +302,16 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 			}
 			d.Update("MediaBox", vp.Array())
 			d.Update("CropBox", vp.Array())
-			d.Delete("Rotate")
+			d.Update("Rotate", types.Integer(0))
+			log.Debug("normalized page rotation", "page", pageNum, "rotate", pageRot)
 		}
 
-		resDict := attrs.Resources
+		var resDict types.Dict
+		if attrs.Resources != nil {
+			if cloned, ok := attrs.Resources.Clone().(types.Dict); ok {
+				resDict = cloned
+			}
+		}
 		if resDict == nil {
 			resDict = types.NewDict()
 		}
@@ -292,26 +321,45 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 			if err != nil {
 				return fmt.Errorf("page %d xobject resources: %w", pageNum, err)
 			}
-			xobjDict = deref
+			if deref != nil {
+				if cloned, ok := deref.Clone().(types.Dict); ok {
+					xobjDict = cloned
+				}
+			}
 		}
 		if xobjDict == nil {
 			xobjDict = types.NewDict()
 		}
-		for _, s := range pageStamps[pageNum] {
-			xobjDict.Insert(s.xobjName, *s.imgRef)
+
+		stamps := pageStamps[pageNum]
+		for si := range stamps {
+			name := stamps[si].xobjName
+			for {
+				existing, exists := xobjDict[name]
+				if !exists {
+					break
+				}
+				if existingRef, ok := existing.(types.IndirectRef); ok && existingRef == *stamps[si].imgRef {
+					break
+				}
+				nextXObjSeq++
+				name = fmt.Sprintf("MToolsSig%d", nextXObjSeq)
+			}
+			stamps[si].xobjName = name
+			xobjDict.Update(name, *stamps[si].imgRef)
 		}
-		resDict.Insert("XObject", xobjDict)
+		resDict.Update("XObject", xobjDict)
 		d.Update("Resources", resDict)
 
 		var stampBuf bytes.Buffer
-		for _, s := range pageStamps[pageNum] {
+		for _, s := range stamps {
 			pdfX := vp.LL.X + s.offsetX
 			pdfY := vp.LL.Y + vp.Height() - (s.offsetY + s.drawnH)
 			fmt.Fprintf(&stampBuf, "q %.5f 0 0 %.5f %.5f %.5f cm /%s Do Q\n",
 				s.drawnW, s.drawnH, pdfX, pdfY, s.xobjName)
 		}
 
-		if err := appendIsolatedPageOverlay(pdfCtx, d, pageRot, vp.Width(), vp.Height(), stampBuf.Bytes()); err != nil {
+		if err := appendIsolatedPageOverlay(pdfCtx, d, pageRot, origLL, vp.LL, vp.Width(), vp.Height(), stampBuf.Bytes()); err != nil {
 			return fmt.Errorf("page %d overlay: %w", pageNum, err)
 		}
 	}
@@ -334,6 +382,13 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 		return fmt.Errorf("stamp pdf: %w", err)
 	}
 
+	// Close input handle before atomic replacement so in-place signing (InFile == OutFile) succeeds on Windows.
+	if err := f.Close(); err != nil {
+		inClosed = true
+		return fmt.Errorf("close input pdf: %w", err)
+	}
+	inClosed = true
+
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -343,8 +398,16 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 	}
 
 	if err := replaceFileAtomic(tempFile, req.OutFile); err != nil {
+		log.Error("failed to finalize signed output", "out", filepath.Base(req.OutFile), "err", pluginapi.RedactString(err.Error()))
 		return fmt.Errorf("finalize signed output: %w", err)
 	}
+
+	log.Info("signing completed",
+		"out", filepath.Base(req.OutFile),
+		"pages_signed", len(pageNums),
+		"unique_xobjs", len(byContentHash),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 
 	if progress != nil {
 		progress(1.0, "Signing complete!")
@@ -352,7 +415,11 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 	return nil
 }
 
-func appendIsolatedPageOverlay(pdfCtx *model.Context, pageDict types.Dict, pageRot int, vpW, vpH float64, overlayBytes []byte) error {
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func appendIsolatedPageOverlay(pdfCtx *model.Context, pageDict types.Dict, pageRot int, origLL, newLL types.Point, vpW, vpH float64, overlayBytes []byte) error {
 	if len(overlayBytes) == 0 {
 		return nil
 	}
@@ -378,14 +445,20 @@ func appendIsolatedPageOverlay(pdfCtx *model.Context, pageDict types.Dict, pageR
 		if err != nil {
 			return err
 		}
-		pageDict.Insert("Contents", *stampRef)
+		pageDict.Update("Contents", *stampRef)
 		return nil
 	}
 
 	var prefix bytes.Buffer
 	prefix.WriteString(" q ")
 	if pageRot != 0 {
+		if newLL.X != 0 || newLL.Y != 0 {
+			fmt.Fprintf(&prefix, "1 0 0 1 %.5f %.5f cm ", newLL.X, newLL.Y)
+		}
 		prefix.Write(model.ContentBytesForPageRotation(pageRot, vpW, vpH))
+		if origLL.X != 0 || origLL.Y != 0 {
+			fmt.Fprintf(&prefix, "1 0 0 1 %.5f %.5f cm ", -origLL.X, -origLL.Y)
+		}
 	}
 	prefixRef, err := newStreamRef(prefix.Bytes())
 	if err != nil {

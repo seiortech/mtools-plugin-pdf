@@ -121,7 +121,7 @@ func TestPDFiumRendererCheckEngine(t *testing.T) {
 	r.Configure(RendererConfig{WASMPath: badPath})
 	if err := r.CheckEngine(); err == nil {
 		// Note: CheckEngine checks size/stat; invalid magic is caught by ensurePool.
-		_, poolErr := r.ensurePool()
+		_, poolErr := r.ensurePool(context.Background())
 		if poolErr == nil {
 			t.Fatalf("expected ensurePool error for invalid wasm")
 		}

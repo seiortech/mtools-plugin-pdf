@@ -143,8 +143,15 @@ func TestEmptyInputGuards(t *testing.T) {
 
 func TestFindSofficePath(t *testing.T) {
 	origLookPath := lookPath
-	defer func() { lookPath = origLookPath }()
+	origStat := statSoffice
+	defer func() {
+		lookPath = origLookPath
+		statSoffice = origStat
+	}()
 
+	statSoffice = func(name string) (os.FileInfo, error) {
+		return nil, os.ErrNotExist
+	}
 	lookPath = func(file string) (string, error) {
 		if file == "soffice" {
 			return "/custom/bin/soffice", nil

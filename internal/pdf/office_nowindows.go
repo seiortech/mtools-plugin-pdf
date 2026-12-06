@@ -11,3 +11,8 @@ func detectMSOfficeApps() []string {
 func convertWithMSOffice(ctx context.Context, inAbs, outPDF string) error {
 	return ErrUnsupportedEngine
 }
+
+// RunMSOfficeHelper is a no-op on non-Windows platforms.
+func RunMSOfficeHelper(_ []string) int {
+	return 1
+}

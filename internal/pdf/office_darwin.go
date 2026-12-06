@@ -19,17 +19,22 @@ const (
 	set outFile to POSIX file (item 2 of argv)
 	tell application "Pages"
 		set wasRunning to running
-		set doc to open inFile
+		set doc to missing value
 		try
+			set doc to open inFile
 			export doc to outFile as PDF
 		on error errMsg number errNum
-			try
-				close doc saving no
-			end try
+			if doc is not missing value then
+				try
+					close doc saving no
+				end try
+			end if
 			if not wasRunning then quit
 			error errMsg number errNum
 		end try
-		close doc saving no
+		if doc is not missing value then
+			close doc saving no
+		end if
 		if not wasRunning then quit
 	end tell
 end run`
@@ -39,17 +44,22 @@ end run`
 	set outFile to POSIX file (item 2 of argv)
 	tell application "Numbers"
 		set wasRunning to running
-		set doc to open inFile
+		set doc to missing value
 		try
+			set doc to open inFile
 			export doc to outFile as PDF
 		on error errMsg number errNum
-			try
-				close doc saving no
-			end try
+			if doc is not missing value then
+				try
+					close doc saving no
+				end try
+			end if
 			if not wasRunning then quit
 			error errMsg number errNum
 		end try
-		close doc saving no
+		if doc is not missing value then
+			close doc saving no
+		end if
 		if not wasRunning then quit
 	end tell
 end run`
@@ -59,17 +69,22 @@ end run`
 	set outFile to POSIX file (item 2 of argv)
 	tell application "Keynote"
 		set wasRunning to running
-		set doc to open inFile
+		set doc to missing value
 		try
+			set doc to open inFile
 			export doc to outFile as PDF
 		on error errMsg number errNum
-			try
-				close doc saving no
-			end try
+			if doc is not missing value then
+				try
+					close doc saving no
+				end try
+			end if
 			if not wasRunning then quit
 			error errMsg number errNum
 		end try
-		close doc saving no
+		if doc is not missing value then
+			close doc saving no
+		end if
 		if not wasRunning then quit
 	end tell
 end run`
@@ -79,7 +94,13 @@ end run`
 var runOsascript = func(ctx context.Context, argv ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "/usr/bin/osascript", argv...)
 	prepareCommand(cmd)
-	return cmd.CombinedOutput()
+	cmd.Env = restrictedSubprocessEnv()
+	var out boundedOutputBuffer
+	out.limit = 1 << 20
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	return out.Bytes(), err
 }
 
 func detectIWorkApps() []string {

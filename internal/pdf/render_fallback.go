@@ -10,10 +10,12 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 const maxFallbackRenderBytes = 32 << 20 // 32 MiB stdout cap for pdftoppm
@@ -38,26 +40,45 @@ type FallbackRenderer struct{}
 func (r *FallbackRenderer) PageCount(ctx context.Context, pdfPath string) (int, error) {
 	f, err := os.Open(pdfPath)
 	if err != nil {
-		return 0, fmt.Errorf("open pdf %s: %w", pdfPath, err)
+		return 0, fmt.Errorf("open pdf %s: %w", filepath.Base(pdfPath), err)
 	}
 	defer f.Close()
-	return api.PageCount(ctx, f, model.NewStatelessConfiguration())
+	n, err := api.PageCount(ctx, f, model.NewStatelessConfiguration())
+	if err != nil && isPDFPasswordErr(err) {
+		return 0, fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+	}
+	return n, err
 }
 
-// AllPageDimensions reads every page's visual dimensions in points in a single pdfcpu pass.
+// AllPageDimensions reads every page's visual CropBox (fallback MediaBox) dimensions in points in a single pdfcpu pass.
 func (r *FallbackRenderer) AllPageDimensions(ctx context.Context, pdfPath string) ([]PageDim, error) {
 	f, err := os.Open(pdfPath)
 	if err != nil {
-		return nil, fmt.Errorf("open pdf %s: %w", pdfPath, err)
+		return nil, fmt.Errorf("open pdf %s: %w", filepath.Base(pdfPath), err)
 	}
 	defer f.Close()
-	dims, err := api.PageDims(ctx, f, model.NewStatelessConfiguration())
+	boxes, err := api.Boxes(ctx, f, nil, model.NewStatelessConfiguration())
 	if err != nil {
-		return nil, fmt.Errorf("read pdf dimensions %s: %w", pdfPath, err)
+		if isPDFPasswordErr(err) {
+			return nil, fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+		}
+		return nil, fmt.Errorf("read pdf dimensions %s: %w", filepath.Base(pdfPath), err)
 	}
-	out := make([]PageDim, len(dims))
-	for i, d := range dims {
-		out[i] = PageDim{Width: d.Width, Height: d.Height}
+	out := make([]PageDim, len(boxes))
+	for i, pb := range boxes {
+		rect := pb.CropBox()
+		if rect == nil {
+			rect = pb.MediaBox()
+		}
+		if rect == nil {
+			continue
+		}
+		w, h := rect.Width(), rect.Height()
+		rot := ((pb.Rot % 360) + 360) % 360
+		if rot == 90 || rot == 270 {
+			w, h = h, w
+		}
+		out[i] = PageDim{Width: w, Height: h}
 	}
 	return out, nil
 }
@@ -78,36 +99,58 @@ func (r *FallbackRenderer) PageDimensions(ctx context.Context, pdfPath string, p
 }
 
 func (r *FallbackRenderer) RenderPage(ctx context.Context, pdfPath string, pageNum int, scale float64) (image.Image, error) {
-	if scale <= 0 {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if pageNum < 1 {
+		return nil, ErrPageOutOfRange
+	}
+	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
 		scale = 1.0
 	}
 
 	if pdftoppmPath, err := exec.LookPath("pdftoppm"); err == nil {
-		dpi := int(math.Round(72.0 * scale))
+		var wPt, hPt float64
+		if w, h, dimErr := r.PageDimensions(ctx, pdfPath, pageNum); dimErr == nil {
+			wPt, hPt = w, h
+		}
+		effScale := computeAdaptiveRenderScale(scale, wPt, hPt, defaultRenderMaxDimPx, defaultRenderMaxPixels)
+		dpi := int(math.Round(72.0 * effScale))
 		if dpi < 36 {
 			dpi = 36
 		}
 		if dpi > 300 {
 			dpi = 300
 		}
+		inArg := pdfPath
+		if abs, absErr := filepath.Abs(pdfPath); absErr == nil {
+			inArg = abs
+		}
 		cmd := exec.CommandContext(ctx, pdftoppmPath,
 			"-png",
 			"-f", strconv.Itoa(pageNum),
 			"-l", strconv.Itoa(pageNum),
 			"-r", strconv.Itoa(dpi),
-			pdfPath,
+			"--",
+			inArg,
 			"-",
 		)
 		prepareCommand(cmd)
 		setCmdHideWindow(cmd)
+		cmd.Env = restrictedSubprocessEnv()
 		out := &limitedBuffer{limit: maxFallbackRenderBytes}
 		cmd.Stdout = out
 		if err := cmd.Run(); err == nil && !out.exceeded {
-			if img, err := png.Decode(&out.buf); err == nil {
-				return img, nil
+			raw := out.buf.Bytes()
+			if cfg, cfgErr := png.DecodeConfig(bytes.NewReader(raw)); cfgErr == nil && cfg.Width > 0 && cfg.Height > 0 && int64(cfg.Width)*int64(cfg.Height) <= defaultRenderMaxPixels {
+				if img, decErr := png.Decode(bytes.NewReader(raw)); decErr == nil {
+					return img, nil
+				}
 			}
 		} else if ctx.Err() != nil {
 			return nil, ctx.Err()
+		} else if err != nil {
+			pluginapi.LoggerFromContext(ctx).With("component", "renderer").Debug("pdftoppm fallback failed", "page", pageNum, "err", pluginapi.RedactString(err.Error()))
 		}
 	}
 

@@ -45,9 +45,12 @@ func (j PDFJob) Run(ctx context.Context, progress func(job.Progress)) (res job.R
 	start := time.Now()
 	log.Info("pdf job started", "files", len(j.InputFiles))
 	defer func() {
+		if errors.Is(err, context.Canceled) {
+			err = job.ErrCanceled
+		}
 		dur := time.Since(start).Milliseconds()
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, job.ErrCanceled) {
+			if errors.Is(err, job.ErrCanceled) {
 				log.Warn("pdf job canceled", "duration_ms", dur)
 			} else {
 				log.Error("pdf job failed", "duration_ms", dur, "err", pluginapi.RedactString(err.Error()))
@@ -124,12 +127,17 @@ func (j PDFJob) Run(ctx context.Context, progress func(job.Progress)) (res job.R
 		}, nil
 
 	case OpOffice:
-		if len(j.InputFiles) == 0 {
+		cleanFiles := filterNonEmptyPaths(j.InputFiles)
+		if len(cleanFiles) == 0 {
 			return job.Result{}, ErrEmptyInput
 		}
+		if strings.TrimSpace(j.OutputDir) == "" {
+			return job.Result{}, ErrMissingOutput
+		}
 		var outputs []string
-		total := len(j.InputFiles)
-		for i, f := range j.InputFiles {
+		stems := DisambiguateOfficeStems(cleanFiles)
+		total := len(cleanFiles)
+		for i, f := range cleanFiles {
 			select {
 			case <-ctx.Done():
 				return job.Result{}, job.ErrCanceled
@@ -149,6 +157,7 @@ func (j PDFJob) Run(ctx context.Context, progress func(job.Progress)) (res job.R
 				SofficePath: j.SofficePath,
 				InputFile:   f,
 				OutputDir:   j.OutputDir,
+				OutputName:  stems[i],
 			})
 			if err != nil {
 				return job.Result{Outputs: outputs}, err
@@ -163,6 +172,6 @@ func (j PDFJob) Run(ctx context.Context, progress func(job.Progress)) (res job.R
 		}, nil
 
 	default:
-		return job.Result{}, fmt.Errorf("unknown operation type: %s", j.Op)
+		return job.Result{}, fmt.Errorf("%w: %s", ErrUnknownAction, j.Op)
 	}
 }

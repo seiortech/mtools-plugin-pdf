@@ -13,23 +13,31 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/seiortech/mtools-plugin-pdf/internal/pdf"
 	pdfui "github.com/seiortech/mtools-plugin-pdf/pdf"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
+const (
+	maxRPCSignPlacements     = 100
+	maxRPCSignPNGBase64Bytes = 22 << 20 // ~16 MiB decoded
+	maxRPCSignPixels         = 16_000_000
+)
+
 type pdfServer struct{}
 
 func resolveSofficePath(settings map[string]string) (string, error) {
-	path := settings["soffice_path"]
+	path := pdf.ExpandHome(settings["soffice_path"])
 	if path == "" {
-		path = settings["helper_soffice"]
+		path = pdf.ExpandHome(settings["helper_soffice"])
 	}
 	return pdf.FindSofficePath(path)
 }
 
 func (s *pdfServer) Inspect(ctx context.Context, p pluginapi.InspectParams) (pluginapi.InspectResult, error) {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "runner")
 	res := pluginapi.InspectResult{
 		Fields:       make(map[string]pluginapi.InspectFieldUpdate),
 		Metadata:     make(map[string]string),
@@ -38,19 +46,21 @@ func (s *pdfServer) Inspect(ctx context.Context, p pluginapi.InspectParams) (plu
 
 	// Inspect page counts for files
 	for _, fieldID := range []string{"split_file", "extract_file", "sign_file"} {
-		if files, ok := p.Inputs[fieldID]; ok && len(files) > 0 && files[0] != "" {
+		if files, ok := p.Inputs[fieldID]; ok && len(files) > 0 && strings.TrimSpace(files[0]) != "" {
 			if count, err := pdf.GetPageCount(ctx, files[0]); err == nil {
 				res.Fields[fieldID] = pluginapi.InspectFieldUpdate{
 					Info: fmt.Sprintf("%d pages", count),
 				}
+			} else {
+				log.Debug("inspect page count failed", "field", fieldID, "err", pluginapi.RedactString(err.Error()))
 			}
 		}
 	}
 
 	// Helper status for Office conversion engines
-	customSoffice := p.Settings["soffice_path"]
+	customSoffice := pdf.ExpandHome(p.Settings["soffice_path"])
 	if customSoffice == "" {
-		customSoffice = p.Settings["helper_soffice"]
+		customSoffice = pdf.ExpandHome(p.Settings["helper_soffice"])
 	}
 	officeStatus := pdf.DetectOfficeEngines(customSoffice)
 	msg := "Install LibreOffice (or Microsoft Office on Windows / Apple Pages, Numbers, Keynote on macOS) for office document conversion"
@@ -68,17 +78,19 @@ func (s *pdfServer) Inspect(ctx context.Context, p pluginapi.InspectParams) (plu
 
 func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pluginapi.Progress) error) (res pluginapi.RunResult, err error) {
 	if p.Tool != "pdf" {
-		return pluginapi.RunResult{}, errors.New("unsupported tool")
+		return pluginapi.RunResult{}, pdf.ErrUnsupportedTool
 	}
 
 	log := pluginapi.LoggerFromContext(ctx).With("component", "runner", "action", p.Action, "job_id", p.JobID)
+	start := time.Now()
 	log.Info("action started")
 	defer func() {
+		dur := time.Since(start).Milliseconds()
 		if err != nil {
-			log.Error("action failed", "err", pluginapi.RedactString(err.Error()))
+			log.Error("action failed", "duration_ms", dur, "err", pluginapi.RedactString(err.Error()))
 			return
 		}
-		log.Info("action completed", "outputs", len(res.Outputs))
+		log.Info("action completed", "outputs", len(res.Outputs), "duration_ms", dur)
 	}()
 
 	switch p.Action {
@@ -88,10 +100,10 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
 		outFiles := p.Inputs["output_file"]
-		if len(outFiles) == 0 || outFiles[0] == "" {
-			return pluginapi.RunResult{}, errors.New("missing output file")
+		if len(outFiles) == 0 || strings.TrimSpace(outFiles[0]) == "" {
+			return pluginapi.RunResult{}, pdf.ErrMissingOutput
 		}
-		outFile := outFiles[0]
+		outFile := pdf.ExpandHome(outFiles[0])
 		_ = emit(pluginapi.Progress{
 			JobID:   p.JobID,
 			Done:    10,
@@ -119,22 +131,24 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 
 	case "split":
 		inFiles := p.Inputs["split_file"]
-		if len(inFiles) == 0 || inFiles[0] == "" {
+		if len(inFiles) == 0 || strings.TrimSpace(inFiles[0]) == "" {
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
 		inFile := inFiles[0]
-		outDir := p.Settings["output_dir"]
-		if len(p.Inputs["output_dir"]) > 0 && p.Inputs["output_dir"][0] != "" {
-			outDir = p.Inputs["output_dir"][0]
+		outDir := pdf.ExpandHome(p.Settings["output_dir"])
+		if len(p.Inputs["output_dir"]) > 0 && strings.TrimSpace(p.Inputs["output_dir"][0]) != "" {
+			outDir = pdf.ExpandHome(p.Inputs["output_dir"][0])
 		}
 		if outDir == "" {
-			return pluginapi.RunResult{}, errors.New("missing output directory")
+			return pluginapi.RunResult{}, pdf.ErrMissingOutput
 		}
 		span := 1
-		if spans, ok := p.Inputs["split_span"]; ok && len(spans) > 0 && spans[0] != "" {
-			if n, err := strconv.Atoi(strings.TrimSpace(spans[0])); err == nil && n > 0 {
-				span = n
+		if spans, ok := p.Inputs["split_span"]; ok && len(spans) > 0 && strings.TrimSpace(spans[0]) != "" {
+			n, err := strconv.Atoi(strings.TrimSpace(spans[0]))
+			if err != nil || n <= 0 {
+				return pluginapi.RunResult{}, fmt.Errorf("%w: split_span must be a positive integer", pdf.ErrInvalidRange)
 			}
+			span = n
 		}
 		_ = emit(pluginapi.Progress{
 			JobID:   p.JobID,
@@ -164,22 +178,28 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 
 	case "extract":
 		inFiles := p.Inputs["extract_file"]
-		if len(inFiles) == 0 || inFiles[0] == "" {
+		if len(inFiles) == 0 || strings.TrimSpace(inFiles[0]) == "" {
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
 		inFile := inFiles[0]
 		outFiles := p.Inputs["output_file"]
-		if len(outFiles) == 0 || outFiles[0] == "" {
-			return pluginapi.RunResult{}, errors.New("missing output file")
+		if len(outFiles) == 0 || strings.TrimSpace(outFiles[0]) == "" {
+			return pluginapi.RunResult{}, pdf.ErrMissingOutput
 		}
-		outFile := outFiles[0]
+		outFile := pdf.ExpandHome(outFiles[0])
 		pagesRaw := p.Inputs["pages"]
-		if len(pagesRaw) == 0 || pagesRaw[0] == "" {
+		if len(pagesRaw) == 0 || strings.TrimSpace(pagesRaw[0]) == "" {
 			return pluginapi.RunResult{}, pdf.ErrInvalidRange
 		}
-		pages := strings.Split(pagesRaw[0], ",")
-		for i := range pages {
-			pages[i] = strings.TrimSpace(pages[i])
+		rawTokens := strings.Split(pagesRaw[0], ",")
+		pages := make([]string, 0, len(rawTokens))
+		for _, tok := range rawTokens {
+			if trimmed := strings.TrimSpace(tok); trimmed != "" {
+				pages = append(pages, trimmed)
+			}
+		}
+		if len(pages) == 0 {
+			return pluginapi.RunResult{}, pdf.ErrInvalidRange
 		}
 		_ = emit(pluginapi.Progress{
 			JobID:   p.JobID,
@@ -212,10 +232,10 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
 		outFiles := p.Inputs["output_file"]
-		if len(outFiles) == 0 || outFiles[0] == "" {
-			return pluginapi.RunResult{}, errors.New("missing output file")
+		if len(outFiles) == 0 || strings.TrimSpace(outFiles[0]) == "" {
+			return pluginapi.RunResult{}, pdf.ErrMissingOutput
 		}
-		outFile := outFiles[0]
+		outFile := pdf.ExpandHome(outFiles[0])
 		_ = emit(pluginapi.Progress{
 			JobID:   p.JobID,
 			Done:    20,
@@ -242,16 +262,22 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 		}, nil
 
 	case "office":
-		officeFiles := p.Inputs["office_file"]
+		rawOffice := p.Inputs["office_file"]
+		officeFiles := make([]string, 0, len(rawOffice))
+		for _, f := range rawOffice {
+			if t := strings.TrimSpace(f); t != "" {
+				officeFiles = append(officeFiles, t)
+			}
+		}
 		if len(officeFiles) == 0 {
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
-		outDir := p.Settings["output_dir"]
-		if len(p.Inputs["output_dir"]) > 0 && p.Inputs["output_dir"][0] != "" {
-			outDir = p.Inputs["output_dir"][0]
+		outDir := pdf.ExpandHome(p.Settings["output_dir"])
+		if len(p.Inputs["output_dir"]) > 0 && strings.TrimSpace(p.Inputs["output_dir"][0]) != "" {
+			outDir = pdf.ExpandHome(p.Inputs["output_dir"][0])
 		}
 		if outDir == "" {
-			return pluginapi.RunResult{}, errors.New("missing output directory")
+			return pluginapi.RunResult{}, pdf.ErrMissingOutput
 		}
 		sofficePath, _ := resolveSofficePath(p.Settings)
 		officeEngine, err := pdf.ParseOfficeEngine(p.Settings["office_engine"])
@@ -259,11 +285,9 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 			return pluginapi.RunResult{}, err
 		}
 		var outputs []string
+		stems := pdf.DisambiguateOfficeStems(officeFiles)
 		total := len(officeFiles)
 		for i, officeFile := range officeFiles {
-			if officeFile == "" {
-				continue
-			}
 			pct := 20.0 + (float64(i)/float64(total))*70.0
 			_ = emit(pluginapi.Progress{
 				JobID:   p.JobID,
@@ -278,9 +302,10 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 				SofficePath: sofficePath,
 				InputFile:   officeFile,
 				OutputDir:   outDir,
+				OutputName:  stems[i],
 			})
 			if err != nil {
-				return pluginapi.RunResult{Outputs: outputs}, err
+				return pluginapi.RunResult{JobID: p.JobID, Outputs: outputs}, err
 			}
 			outputs = append(outputs, outPDF)
 		}
@@ -300,15 +325,15 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 
 	case "sign":
 		inFiles := p.Inputs["sign_file"]
-		if len(inFiles) == 0 || inFiles[0] == "" {
+		if len(inFiles) == 0 || strings.TrimSpace(inFiles[0]) == "" {
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
 		inFile := inFiles[0]
 		outFiles := p.Inputs["output_file"]
-		if len(outFiles) == 0 || outFiles[0] == "" {
-			return pluginapi.RunResult{}, errors.New("missing output file")
+		if len(outFiles) == 0 || strings.TrimSpace(outFiles[0]) == "" {
+			return pluginapi.RunResult{}, pdf.ErrMissingOutput
 		}
-		outFile := outFiles[0]
+		outFile := pdf.ExpandHome(outFiles[0])
 		type rawSignPlacement struct {
 			ID        string  `json:"id"`
 			Page      int     `json:"page"`
@@ -321,30 +346,46 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 			Base64PNG string  `json:"base64_png"`
 		}
 		var placements []pdf.PlacedSignature
-		if rawJSON, ok := p.Inputs["placements"]; ok && len(rawJSON) > 0 && rawJSON[0] != "" {
+		if rawJSON, ok := p.Inputs["placements"]; ok && len(rawJSON) > 0 && strings.TrimSpace(rawJSON[0]) != "" {
 			var rawList []rawSignPlacement
-			if err := json.Unmarshal([]byte(rawJSON[0]), &rawList); err == nil {
-				for _, r := range rawList {
-					var img image.Image
-					if r.Base64PNG != "" {
-						if data, err := base64.StdEncoding.DecodeString(r.Base64PNG); err == nil {
-							img, _ = png.Decode(bytes.NewReader(data))
-						}
+			if err := json.Unmarshal([]byte(rawJSON[0]), &rawList); err != nil {
+				return pluginapi.RunResult{}, fmt.Errorf("invalid placements JSON: %w", err)
+			}
+			if len(rawList) > maxRPCSignPlacements {
+				return pluginapi.RunResult{}, fmt.Errorf("too many placements (%d > %d)", len(rawList), maxRPCSignPlacements)
+			}
+			for i, r := range rawList {
+				var img image.Image
+				if r.Base64PNG != "" {
+					if len(r.Base64PNG) > maxRPCSignPNGBase64Bytes {
+						return pluginapi.RunResult{}, fmt.Errorf("placement %d PNG payload too large", i)
 					}
-					placements = append(placements, pdf.PlacedSignature{
-						ID:       r.ID,
-						Page:     r.Page,
-						X:        r.X,
-						Y:        r.Y,
-						Width:    r.Width,
-						Height:   r.Height,
-						Rotation: r.Rotation,
-						Opacity:  r.Opacity,
-						Crop:     pdf.DefaultNormalizedRect(),
-						InkMode:  pdf.InkOriginal,
-						Image:    img,
-					})
+					data, err := base64.StdEncoding.DecodeString(r.Base64PNG)
+					if err != nil {
+						return pluginapi.RunResult{}, fmt.Errorf("placement %d invalid base64 PNG: %w", i, err)
+					}
+					cfg, err := png.DecodeConfig(bytes.NewReader(data))
+					if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxRPCSignPixels {
+						return pluginapi.RunResult{}, fmt.Errorf("placement %d invalid or oversized PNG", i)
+					}
+					img, err = png.Decode(bytes.NewReader(data))
+					if err != nil {
+						return pluginapi.RunResult{}, fmt.Errorf("placement %d decode PNG: %w", i, err)
+					}
 				}
+				placements = append(placements, pdf.PlacedSignature{
+					ID:       r.ID,
+					Page:     r.Page,
+					X:        r.X,
+					Y:        r.Y,
+					Width:    r.Width,
+					Height:   r.Height,
+					Rotation: r.Rotation,
+					Opacity:  r.Opacity,
+					Crop:     pdf.DefaultNormalizedRect(),
+					InkMode:  pdf.InkOriginal,
+					Image:    img,
+				})
 			}
 		}
 		_ = emit(pluginapi.Progress{
@@ -380,13 +421,13 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 	case "fetch_pdfium":
 		targetDir := ""
 		if dirs := p.Inputs["output_dir"]; len(dirs) > 0 && strings.TrimSpace(dirs[0]) != "" {
-			targetDir = strings.TrimSpace(dirs[0])
+			targetDir = pdf.ExpandHome(dirs[0])
 		}
 		if targetDir == "" {
-			targetDir = p.SharedToolsDir()
+			targetDir = pdf.ExpandHome(p.SharedToolsDir())
 		}
 		if targetDir == "" {
-			targetDir = strings.TrimSpace(p.Settings[pluginapi.SettingPluginDataDir])
+			targetDir = pdf.ExpandHome(p.Settings[pluginapi.SettingPluginDataDir])
 		}
 		if targetDir == "" {
 			return pluginapi.RunResult{}, errors.New("shared tools directory is unavailable")
@@ -413,15 +454,18 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 		return pluginapi.RunResult{
 			JobID:   p.JobID,
 			Outputs: []string{targetPath},
-			Summary: "Installed pdfium.wasm at " + targetPath,
+			Summary: "Installed pdfium.wasm successfully.",
 		}, nil
 
 	default:
-		return pluginapi.RunResult{}, errors.New("unknown action")
+		return pluginapi.RunResult{}, pdf.ErrUnknownAction
 	}
 }
 
-func main() {
+func runMain() int {
+	if len(os.Args) >= 2 && os.Args[1] == "--internal-msoffice-convert" {
+		return pdf.RunMSOfficeHelper(os.Args[2:])
+	}
 	identity := pluginapi.InitializeResult{
 		Protocol: pluginapi.Protocol,
 		PluginID: "com.mtools.pdf",
@@ -431,6 +475,11 @@ func main() {
 	live := pdfui.NewLiveUI()
 	defer func() { _ = live.Close(context.Background()) }()
 	if err := pluginapi.ServeLive(context.Background(), os.Stdin, os.Stdout, identity, server, live); err != nil {
-		os.Exit(1)
+		return 1
 	}
+	return 0
+}
+
+func main() {
+	os.Exit(runMain())
 }

@@ -4,14 +4,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 const (
@@ -28,39 +34,90 @@ var (
 
 var wasmMagicHeader = []byte{0x00, 'a', 's', 'm'}
 
+func defaultPDFiumHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 5 * time.Minute,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("refusing non-HTTPS redirect")
+			}
+			host := req.URL.Hostname()
+			if strings.EqualFold(host, "localhost") {
+				return errors.New("refusing loopback redirect")
+			}
+			if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+				return errors.New("refusing private/loopback IP redirect")
+			}
+			return nil
+		},
+	}
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
 // DownloadPDFiumWASM downloads and verifies pdfium.wasm into targetPath atomically.
 func DownloadPDFiumWASM(ctx context.Context, targetPath string, progress func(done float64, msg string)) error {
-	return DownloadPDFiumWASMWithClient(ctx, &http.Client{Timeout: 5 * time.Minute}, SharedPDFiumWASMURL, SharedPDFiumWASMSHA256, targetPath, progress)
+	return DownloadPDFiumWASMWithClient(ctx, defaultPDFiumHTTPClient(), SharedPDFiumWASMURL, SharedPDFiumWASMSHA256, targetPath, progress)
 }
 
 // DownloadPDFiumWASMWithClient downloads pdfium.wasm using the supplied HTTP client,
 // verifying the WASM magic header and expected SHA-256 checksum before renaming into place.
 func DownloadPDFiumWASMWithClient(ctx context.Context, client *http.Client, rawURL, expectedSHA256, targetPath string, progress func(done float64, msg string)) error {
-	if targetPath == "" {
-		return errors.New("target path is required")
+	if strings.TrimSpace(targetPath) == "" {
+		return ErrMissingOutput
+	}
+	expectedSHA256 = strings.TrimSpace(expectedSHA256)
+	if !isValidSHA256Hex(expectedSHA256) {
+		return fmt.Errorf("%w: expected SHA-256 digest is missing or invalid", ErrPDFiumDownloadChecksum)
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
+		client = defaultPDFiumHTTPClient()
 	}
+	log := pluginapi.LoggerFromContext(ctx).With("component", "download")
+	start := time.Now()
+	log.Info("pdfium download started", "target", filepath.Base(targetPath))
+
+	parsedURL, parseErr := url.Parse(rawURL)
+	if parseErr != nil || (parsedURL.Scheme != "https" && parsedURL.Scheme != "http") {
+		return fmt.Errorf("invalid download URL")
+	}
+
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return fmt.Errorf("create pdfium directory: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return fmt.Errorf("build download request: %w", err)
+		return fmt.Errorf("build download request: %s", pluginapi.RedactString(err.Error()))
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("download pdfium.wasm: %w", err)
+		log.Error("pdfium download request failed", "err", pluginapi.RedactString(err.Error()))
+		return fmt.Errorf("download pdfium.wasm: %s", pluginapi.RedactString(err.Error()))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		log.Error("pdfium download unexpected status", "status", resp.StatusCode)
 		return fmt.Errorf("download pdfium.wasm: HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxPDFiumWASMBytes {
+		return fmt.Errorf("pdfium.wasm exceeds %d MiB limit", maxPDFiumWASMBytes>>20)
 	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), ".pdfium-*.wasm.tmp")
@@ -136,7 +193,8 @@ func DownloadPDFiumWASMWithClient(ctx context.Context, client *http.Client, rawU
 	}
 
 	gotSHA := hex.EncodeToString(hasher.Sum(nil))
-	if expectedSHA256 != "" && gotSHA != expectedSHA256 {
+	if !strings.EqualFold(gotSHA, expectedSHA256) {
+		log.Error("pdfium checksum mismatch")
 		return fmt.Errorf("%w: got %s, want %s", ErrPDFiumDownloadChecksum, gotSHA, expectedSHA256)
 	}
 
@@ -144,6 +202,7 @@ func DownloadPDFiumWASMWithClient(ctx context.Context, client *http.Client, rawU
 		return fmt.Errorf("install pdfium.wasm: %w", err)
 	}
 	cleanupTmp = false
+	log.Info("pdfium download completed", "bytes", total, "duration_ms", time.Since(start).Milliseconds())
 	if progress != nil {
 		progress(1.0, "pdfium.wasm verified and ready")
 	}

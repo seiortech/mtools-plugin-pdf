@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"os"
 	"sync"
 )
 
@@ -74,7 +75,7 @@ func AllPageDimensions(ctx context.Context, r PageRenderer, pdfPath string) ([]P
 // using 2.0x HiDPI at normal reading zoom (<=1.5x), tapering at extreme zoom so peak
 // bitmap size never exceeds maxDimPx on either edge or maxPixels total area.
 func computeAdaptiveRenderScale(scale, visW, visH float64, maxDimPx int, maxPixels int64) float64 {
-	if scale <= 0 {
+	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
 		scale = 1.0
 	}
 	actual := scale * defaultHiDPIFactor
@@ -82,7 +83,7 @@ func computeAdaptiveRenderScale(scale, visW, visH float64, maxDimPx int, maxPixe
 	if actual > capScale {
 		actual = capScale
 	}
-	if visW > 0 && visH > 0 {
+	if visW > 0 && visH > 0 && !math.IsNaN(visW) && !math.IsNaN(visH) && !math.IsInf(visW, 0) && !math.IsInf(visH, 0) {
 		if maxDimPx > 0 {
 			maxPt := math.Max(visW, visH)
 			if maxPt*actual > float64(maxDimPx) {
@@ -96,17 +97,38 @@ func computeAdaptiveRenderScale(scale, visW, visH float64, maxDimPx int, maxPixe
 			}
 		}
 	}
-	if actual <= 0 {
+	if math.IsNaN(actual) || math.IsInf(actual, 0) || actual <= 0 {
 		actual = 0.5
 	}
 	return actual
 }
 
-// PageCacheKey identifies a rendered page bitmap or encoded page PNG.
+// PageCacheKey identifies a rendered page bitmap or encoded page PNG, fingerprinted by file mtime and size.
 type PageCacheKey struct {
-	PDFPath   string
-	PageNum   int
-	Scale1000 int
+	PDFPath         string
+	PageNum         int
+	Scale1000       int
+	ModTimeUnixNano int64
+	FileSize        int64
+}
+
+// MakePageCacheKey builds a PageCacheKey including file mtime and size when stat succeeds.
+func MakePageCacheKey(pdfPath string, pageNum int, scale float64) PageCacheKey {
+	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
+		scale = 1.0
+	}
+	key := PageCacheKey{
+		PDFPath:   pdfPath,
+		PageNum:   pageNum,
+		Scale1000: int(math.Round(scale * 1000)),
+	}
+	if pdfPath != "" {
+		if fi, err := os.Stat(pdfPath); err == nil && !fi.IsDir() {
+			key.ModTimeUnixNano = fi.ModTime().UnixNano()
+			key.FileSize = fi.Size()
+		}
+	}
+	return key
 }
 
 // PageBitmapCache is a thread-safe LRU cache for rendered PDF page bitmaps
@@ -141,7 +163,7 @@ func estimateImageBytes(img image.Image) int64 {
 // QuantizeRenderScale snaps continuous zoom to 0.25 increments within [0.25, 3.0]
 // so continuous pinch/scroll zoom shares cached raster scales instead of thrashing.
 func QuantizeRenderScale(zoom float64) float64 {
-	if zoom <= 0 {
+	if math.IsNaN(zoom) || math.IsInf(zoom, 0) || zoom <= 0 {
 		return 1.0
 	}
 	q := math.Round(zoom*4) / 4
@@ -177,14 +199,9 @@ func NewPageBitmapCacheWithBudget(capacity int, maxBytes int64) *PageBitmapCache
 
 // Get retrieves a cached page image if present.
 func (c *PageBitmapCache) Get(pdfPath string, pageNum int, scale float64) (image.Image, bool) {
+	key := MakePageCacheKey(pdfPath, pageNum, scale)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	key := PageCacheKey{
-		PDFPath:   pdfPath,
-		PageNum:   pageNum,
-		Scale1000: int(math.Round(scale * 1000)),
-	}
 
 	if elem, ok := c.items[key]; ok {
 		c.evictList.MoveToFront(elem)
@@ -213,15 +230,10 @@ func (c *PageBitmapCache) Put(pdfPath string, pageNum int, scale float64, img im
 	if img == nil {
 		return
 	}
+	key := MakePageCacheKey(pdfPath, pageNum, scale)
+	sz := estimateImageBytes(img)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	key := PageCacheKey{
-		PDFPath:   pdfPath,
-		PageNum:   pageNum,
-		Scale1000: int(math.Round(scale * 1000)),
-	}
-	sz := estimateImageBytes(img)
 
 	if elem, ok := c.items[key]; ok {
 		c.evictList.MoveToFront(elem)
@@ -322,14 +334,10 @@ func NewPageBytesCache(maxBytes int64) *PageBytesCache {
 
 // Get retrieves cached PNG bytes if present.
 func (c *PageBytesCache) Get(pdfPath string, pageNum int, scale float64) ([]byte, bool) {
+	key := MakePageCacheKey(pdfPath, pageNum, scale)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	key := PageCacheKey{
-		PDFPath:   pdfPath,
-		PageNum:   pageNum,
-		Scale1000: int(math.Round(scale * 1000)),
-	}
 	if elem, ok := c.items[key]; ok {
 		c.evictList.MoveToFront(elem)
 		return elem.Value.(*byteCacheEntry).data, true
@@ -342,14 +350,10 @@ func (c *PageBytesCache) Put(pdfPath string, pageNum int, scale float64, data []
 	if len(data) == 0 {
 		return
 	}
+	key := MakePageCacheKey(pdfPath, pageNum, scale)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	key := PageCacheKey{
-		PDFPath:   pdfPath,
-		PageNum:   pageNum,
-		Scale1000: int(math.Round(scale * 1000)),
-	}
 	sz := int64(len(data))
 	if sz > c.maxBytes {
 		return

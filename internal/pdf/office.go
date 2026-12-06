@@ -1,6 +1,7 @@
 package pdf
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -77,6 +78,7 @@ type OfficeConvertSpec struct {
 	SofficePath string
 	InputFile   string
 	OutputDir   string
+	OutputName  string // Optional output base name (without .pdf) to avoid batch collisions
 }
 
 // ParseOfficeEngine validates and normalizes a raw engine setting value.
@@ -261,6 +263,9 @@ func ConvertOfficeToPDFWithSpec(ctx context.Context, spec OfficeConvertSpec) (st
 	if strings.TrimSpace(spec.InputFile) == "" {
 		return "", ErrEmptyInput
 	}
+	if strings.TrimSpace(spec.OutputDir) == "" {
+		return "", ErrMissingOutput
+	}
 	engine, err := ParseOfficeEngine(string(spec.Engine))
 	if err != nil {
 		return "", err
@@ -269,9 +274,13 @@ func ConvertOfficeToPDFWithSpec(ctx context.Context, spec OfficeConvertSpec) (st
 	if err != nil {
 		return "", fmt.Errorf("resolve input path: %w", err)
 	}
+	ext := strings.ToLower(filepath.Ext(inAbs))
 	info, err := os.Stat(inAbs)
-	if err != nil || info.IsDir() {
+	if err != nil {
 		return "", fmt.Errorf("%w: input document unavailable: %v", ErrConversionFailed, err)
+	}
+	if info.IsDir() && !(officeGOOS() == "darwin" && isNativeIWorkExt(ext)) {
+		return "", fmt.Errorf("%w: input path is a directory", ErrConversionFailed)
 	}
 
 	log := pluginapi.LoggerFromContext(ctx).With("component", "office")
@@ -283,7 +292,6 @@ func ConvertOfficeToPDFWithSpec(ctx context.Context, spec OfficeConvertSpec) (st
 		"msoffice", strings.Join(status.MSOfficeApps, ","),
 		"iwork", strings.Join(status.IWorkApps, ","),
 	)
-	ext := strings.ToLower(filepath.Ext(inAbs))
 	backend, err := ResolveOfficeBackend(engine, ext, status, officeGOOS())
 	if err != nil {
 		log.Error("office backend resolution failed", "file", filepath.Base(inAbs), "ext", ext, "requested_engine", string(engine), "err", pluginapi.RedactString(err.Error()))
@@ -302,8 +310,20 @@ func ConvertOfficeToPDFWithSpec(ctx context.Context, spec OfficeConvertSpec) (st
 	defer os.RemoveAll(stageDir)
 
 	baseName := strings.TrimSuffix(filepath.Base(inAbs), filepath.Ext(inAbs))
+	if baseName == "" {
+		baseName = "document"
+	}
+	outBase := strings.TrimSpace(spec.OutputName)
+	if outBase == "" {
+		outBase = baseName
+	} else {
+		outBase = strings.TrimSuffix(filepath.Base(outBase), ".pdf")
+		if outBase == "" || outBase == "." || outBase == ".." {
+			outBase = baseName
+		}
+	}
 	stagedPDF := filepath.Join(stageDir, baseName+".pdf")
-	finalPDF := filepath.Join(spec.OutputDir, baseName+".pdf")
+	finalPDF := filepath.Join(spec.OutputDir, outBase+".pdf")
 
 	switch backend {
 	case OfficeEngineLibreOffice:
@@ -371,8 +391,72 @@ func ConvertOfficeToPDFWithSpec(ctx context.Context, spec OfficeConvertSpec) (st
 	return finalPDF, nil
 }
 
+// DisambiguateOfficeStems returns unique PDF base stems (without .pdf) for a batch of Office files.
+func DisambiguateOfficeStems(files []string) []string {
+	used := make(map[string]int, len(files))
+	out := make([]string, len(files))
+	for i, f := range files {
+		base := strings.TrimSuffix(filepath.Base(f), filepath.Ext(f))
+		if base == "" {
+			base = "document"
+		}
+		key := strings.ToLower(base)
+		used[key]++
+		if used[key] == 1 {
+			out[i] = base
+		} else {
+			out[i] = fmt.Sprintf("%s_%d", base, used[key])
+		}
+	}
+	return out
+}
+
+type boundedOutputBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *boundedOutputBuffer) Write(p []byte) (int, error) {
+	if b.limit > 0 && b.buf.Len() < b.limit {
+		rem := b.limit - b.buf.Len()
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *boundedOutputBuffer) Bytes() []byte {
+	return b.buf.Bytes()
+}
+
+func restrictedSubprocessEnv() []string {
+	allow := []string{
+		"PATH", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+		"SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP",
+		"APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+		"LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+		"TMPDIR",
+	}
+	env := make([]string, 0, len(allow))
+	for _, k := range allow {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
 func libreOfficeProfileURI(dir string) string {
 	slash := filepath.ToSlash(filepath.Clean(dir))
+	if strings.HasPrefix(slash, "//") {
+		trimmed := strings.TrimPrefix(slash, "//")
+		if host, pathPart, ok := strings.Cut(trimmed, "/"); ok && host != "" {
+			return (&url.URL{Scheme: "file", Host: host, Path: "/" + pathPart}).String()
+		}
+	}
 	if !strings.HasPrefix(slash, "/") {
 		slash = "/" + slash
 	}
@@ -383,7 +467,12 @@ func libreOfficeProfileURI(dir string) string {
 func convertWithLibreOffice(ctx context.Context, sofficePath, inAbs, stageDir string) error {
 	log := pluginapi.LoggerFromContext(ctx).With("component", "office", "engine", "libreoffice")
 	log.Debug("invoking LibreOffice", "file", filepath.Base(inAbs))
-	profileDir := filepath.Join(stageDir, ".lo-profile")
+	profileDir, err := os.MkdirTemp("", "mtools-lo-profile-*")
+	if err != nil {
+		profileDir = filepath.Join(stageDir, ".lo-profile")
+	} else {
+		defer os.RemoveAll(profileDir)
+	}
 	args := []string{
 		"-env:UserInstallation=" + libreOfficeProfileURI(profileDir),
 		"--headless",
@@ -395,14 +484,21 @@ func convertWithLibreOffice(ctx context.Context, sofficePath, inAbs, stageDir st
 	}
 	cmd := exec.CommandContext(ctx, sofficePath, args...)
 	prepareCommand(cmd)
+	setCmdHideWindow(cmd)
+	cmd.Env = restrictedSubprocessEnv()
 
-	out, err := cmd.CombinedOutput()
+	var out boundedOutputBuffer
+	out.limit = 1 << 20
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	err = cmd.Run()
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		log.Error("LibreOffice conversion failed", "file", filepath.Base(inAbs), "err", pluginapi.RedactString(err.Error()))
-		return fmt.Errorf("%w: %s (%v)", ErrConversionFailed, strings.TrimSpace(string(out)), err)
+		return fmt.Errorf("%w: %s (%v)", ErrConversionFailed, strings.TrimSpace(string(out.Bytes())), err)
 	}
 	return nil
 }
@@ -412,10 +508,22 @@ func replaceFileAtomic(src, dst string) error {
 	if err == nil {
 		return nil
 	}
-	// On Windows os.Rename fails when dst already exists; remove and retry.
 	if runtime.GOOS == "windows" {
-		_ = os.Remove(dst)
-		return os.Rename(src, dst)
+		// Go's os.Rename on Windows uses MOVEFILE_REPLACE_EXISTING; never unlink dst first.
+		// Retry briefly only for transient antivirus/sharing locks.
+		backoffs := []time.Duration{
+			15 * time.Millisecond,
+			30 * time.Millisecond,
+			60 * time.Millisecond,
+			120 * time.Millisecond,
+			240 * time.Millisecond,
+		}
+		for _, d := range backoffs {
+			time.Sleep(d)
+			if err = os.Rename(src, dst); err == nil {
+				return nil
+			}
+		}
 	}
 	return err
 }

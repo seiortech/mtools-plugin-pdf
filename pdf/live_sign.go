@@ -53,11 +53,27 @@ func (u *LiveUI) initSignVaultLocked(session *pluginapi.UISession) {
 }
 
 func (u *LiveUI) syncVaultAssetsLocked(session *pluginapi.UISession) {
-	if session == nil || session.AssetsDir() == "" || u.vault == nil {
+	if u.vault == nil {
+		return
+	}
+	items := u.vault.List()
+	clear(u.vaultNodeTokens)
+	usedTokens := make(map[string]int, len(items))
+	for _, it := range items {
+		baseTok := safeNodeIDToken(it.ID)
+		tok := baseTok
+		usedTokens[baseTok]++
+		if usedTokens[baseTok] > 1 {
+			tok = fmt.Sprintf("%s_%d", baseTok, usedTokens[baseTok])
+		}
+		u.vaultNodeTokens[it.ID] = tok
+		u.vaultNodeTokens["tok:"+tok] = it.ID
+	}
+
+	if session == nil || session.AssetsDir() == "" {
 		return
 	}
 	dir := session.AssetsDir()
-	items := u.vault.List()
 	keep := make(map[string]bool, len(items))
 	for _, it := range items {
 		keep[it.ID] = true
@@ -77,12 +93,30 @@ func (u *LiveUI) syncVaultAssetsLocked(session *pluginapi.UISession) {
 		if err != nil || len(pngBytes) == 0 {
 			continue
 		}
-		name := "vault-" + it.ID + ".png"
+		tok := u.vaultNodeTokens[it.ID]
+		if tok == "" {
+			tok = safeNodeIDToken(it.ID)
+		}
+		name := "vault-" + tok + ".png"
 		if writeAssetBytes(dir, name, pngBytes) == nil {
 			u.vaultAssets[it.ID] = "asset:" + name
 			u.vaultFiles[it.ID] = name
 		}
 	}
+}
+
+func (u *LiveUI) vaultTokenLocked(id string) string {
+	if tok, ok := u.vaultNodeTokens[id]; ok && tok != "" {
+		return tok
+	}
+	return safeNodeIDToken(id)
+}
+
+func (u *LiveUI) resolveVaultTokenLocked(tokOrID string) string {
+	if id, ok := u.vaultNodeTokens["tok:"+tokOrID]; ok && id != "" {
+		return id
+	}
+	return tokOrID
 }
 
 func (u *LiveUI) clearVaultAssetsLocked(session *pluginapi.UISession) {
@@ -94,6 +128,7 @@ func (u *LiveUI) clearVaultAssetsLocked(session *pluginapi.UISession) {
 	}
 	clear(u.vaultFiles)
 	clear(u.vaultAssets)
+	clear(u.vaultNodeTokens)
 }
 
 func (u *LiveUI) clearPlacementAssetsLocked(session *pluginapi.UISession) {
@@ -110,27 +145,61 @@ func (u *LiveUI) clearPlacementAssetsLocked(session *pluginapi.UISession) {
 	u.visualAssets = make(map[placedVisualKey]*sharedPlacedAsset)
 }
 
-func (u *LiveUI) loadSignPDFLocked(ctx context.Context, pdfPath string, session *pluginapi.UISession) {
-	u.signErrMsg = ""
-	u.signStatusMsg = ""
-	u.inlineError = ""
-
-	item := u.makeItemLocked(ctx, pdfPath, session, false)
+func (u *LiveUI) applyLoadedSignPDFLocked(item liveFileItem, session *pluginapi.UISession) {
 	if item.PageCount <= 0 {
 		u.signErrMsg = u.t("pdf.sign_open_failed", "Failed to open PDF or PDF has no pages.")
 		return
 	}
-
 	u.signFile = &item
 	u.placements = nil
 	u.activeSignID = ""
 	u.signExportDone = false
 	u.signExportErr = ""
 	u.signExportPath = ""
+	u.scrollSmooth = false
 	u.clearPlacementAssetsLocked(session)
 	u.rebuildPreviewLocked(session, true)
-	u.computeFitZoomLocked()
-	u.zoom = u.fitZoom
+}
+
+func (u *LiveUI) loadSignPDFLocked(ctx context.Context, pdfPath string, session *pluginapi.UISession) {
+	u.signErrMsg = ""
+	u.signStatusMsg = ""
+	u.inlineError = ""
+	item := u.makeItemLocked(ctx, pdfPath, session, false)
+	u.applyLoadedSignPDFLocked(item, session)
+}
+
+func (u *LiveUI) loadSignPDFAsyncLocked(ctx context.Context, pdfPath string, session *pluginapi.UISession) {
+	if session == nil {
+		u.loadSignPDFLocked(ctx, pdfPath, nil)
+		return
+	}
+	u.signErrMsg = ""
+	u.signStatusMsg = ""
+	u.inlineError = ""
+	u.stageGen++
+	gen := u.stageGen
+	u.probing = true
+	renderer := u.renderer
+	baseCtx := u.sessionCtx
+	if baseCtx == nil {
+		baseCtx = ctx
+	}
+	probeCtx := pluginapi.WithLogger(baseCtx, u.loggerLocked(session))
+	u.workerWG.Add(1)
+	go func() {
+		defer u.workerWG.Done()
+		item := probeFileItem(probeCtx, renderer, pdfPath, "", false, nil)
+		u.mu.Lock()
+		if u.stageGen != gen || (u.sessionCtx != nil && u.sessionCtx.Err() != nil) {
+			u.mu.Unlock()
+			return
+		}
+		u.probing = false
+		u.applyLoadedSignPDFLocked(item, session)
+		u.mu.Unlock()
+		_ = u.renderAndSend(session)
+	}()
 }
 
 func (u *LiveUI) defaultSignedOutputPathLocked() string {
@@ -152,27 +221,33 @@ func (u *LiveUI) signPageDimsAtLocked(pageNum int) pageSize {
 }
 
 func (u *LiveUI) handleSignShortcutLocked(spec string, session *pluginapi.UISession) bool {
-	switch strings.ToLower(strings.TrimSpace(spec)) {
-	case "escape":
-		if u.studio.open {
+	if u.studio.open {
+		switch strings.ToLower(strings.TrimSpace(spec)) {
+		case "escape":
 			u.closeStudioLocked(session)
 			return true
+		case "cmd+z", "ctrl+z":
+			return u.handleStudioClickLocked("pdf.studio.undo", session)
 		}
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(spec)) {
+	case "escape":
 		if u.activeSignID != "" {
 			u.activeSignID = ""
 			return true
 		}
 	case "l", "cmd+l", "ctrl+l":
-		if !u.studio.open && u.signFile != nil {
+		if !u.signExporting && u.signFile != nil {
 			u.lockAspect = !u.lockAspect
 			return true
 		}
 	case "delete", "backspace":
-		if !u.studio.open && u.activeSignID != "" {
+		if !u.signExporting && u.activeSignID != "" {
 			return u.deleteActivePlacementLocked(session)
 		}
 	case "ctrl+d", "cmd+d":
-		if !u.studio.open && u.activeSignID != "" {
+		if !u.signExporting && u.activeSignID != "" {
 			return u.duplicateActivePlacementLocked(session)
 		}
 	}
@@ -182,6 +257,9 @@ func (u *LiveUI) handleSignShortcutLocked(spec string, session *pluginapi.UISess
 func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi.UIEvent, session *pluginapi.UISession) bool {
 	switch ev.Kind {
 	case pluginapi.UIEventResize:
+		if u.signExporting {
+			return false
+		}
 		if strings.HasPrefix(ev.Node, "pdf.sign.placed_") {
 			sigID := strings.TrimPrefix(ev.Node, "pdf.sign.placed_")
 			x, y, w, h, ok := parseResizeRect(ev.Value)
@@ -192,6 +270,9 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 		}
 
 	case pluginapi.UIEventDragEnd:
+		if u.signExporting {
+			return false
+		}
 		if strings.HasPrefix(ev.Node, "pdf.sign.placed_") {
 			sigID := strings.TrimPrefix(ev.Node, "pdf.sign.placed_")
 			x, y, ok := parseDragCoords(ev.Value)
@@ -202,6 +283,9 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 		}
 
 	case pluginapi.UIEventDrop:
+		if u.signExporting {
+			return false
+		}
 		if strings.HasPrefix(ev.Node, "page_") {
 			pageNum, err := strconv.Atoi(strings.TrimPrefix(ev.Node, "page_"))
 			if err != nil {
@@ -234,18 +318,18 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 	case pluginapi.UIEventChange:
 		switch ev.Node {
 		case "pdf.sign.open_pdf", "pdf.sign.empty_open_pdf":
-			if ev.Value != "" {
-				u.loadSignPDFLocked(ctx, ev.Value, session)
+			if ev.Value != "" && !u.signExporting {
+				u.loadSignPDFAsyncLocked(ctx, ev.Value, session)
 				return true
 			}
-		case "pdf.sign.finish_sign":
-			if ev.Value != "" {
+		case "pdf.sign.finish_sign", "pdf.sign.finish_sign_top":
+			if ev.Value != "" && !u.signExporting {
 				u.startSignExportLocked(ev.Value, session)
 				return true
 			}
 		case "pdf.studio.choose_photo":
 			if ev.Value != "" {
-				u.loadStudioPhotoLocked(ev.Value, session)
+				u.loadStudioPhotoAsyncLocked(ev.Value, session)
 				return true
 			}
 		case "pdf.studio.threshold":
@@ -282,16 +366,34 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 			return true
 		}
 		switch ev.Node {
-		case "pdf.sign.use_last_pdf":
-			if u.lastGeneratedPDF != "" {
-				u.loadSignPDFLocked(ctx, u.lastGeneratedPDF, session)
+		case "pdf.sign.cancel_export", "pdf.sign.cancel_export_top":
+			if u.signExporting && u.signExportCancel != nil {
+				u.signExportCancel()
+				u.signExportProgressMsg = u.t("pdf.canceling", "Canceling...")
 				return true
 			}
 			return false
-		case "pdf.sign.cancel_export":
-			if u.signExporting && u.signExportCancel != nil {
-				u.signExportCancel()
-				u.signExportProgressMsg = u.t("pdf.canceled", "Canceling...")
+		case "pdf.sign.dismiss_err":
+			u.signErrMsg = ""
+			return true
+		case "pdf.sign.dismiss_export":
+			u.signExportDone = false
+			u.signExportErr = ""
+			u.signErrMsg = ""
+			return true
+		}
+		if u.signExporting {
+			return false
+		}
+		switch ev.Node {
+		case "pdf.sign.use_last_pdf":
+			if u.lastGeneratedPDF != "" {
+				if _, err := os.Stat(u.lastGeneratedPDF); err != nil {
+					u.lastGeneratedPDFExists = false
+					u.signErrMsg = u.t("pdf.sign_open_failed", "Failed to open PDF or PDF has no pages.")
+					return true
+				}
+				u.loadSignPDFAsyncLocked(ctx, u.lastGeneratedPDF, session)
 				return true
 			}
 			return false
@@ -307,22 +409,18 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 		case "pdf.sign.vault_photo_btn":
 			u.openStudioLocked(studioModePhoto, session)
 			return true
-		case "pdf.sign.dismiss_export":
-			u.signExportDone = false
-			u.signExportErr = ""
-			return true
-		case "pdf.sign.sel_lock":
+		case "pdf.sign.sel_lock", "pdf.sign.insp_pos_lock":
 			return u.toggleActivePlacementLockLocked()
 		case "pdf.sign.insp_lock":
 			u.lockAspect = !u.lockAspect
 			return true
-		case "pdf.sign.sel_rot_left":
+		case "pdf.sign.sel_rot_left", "pdf.sign.insp_rot_left":
 			return u.rotateActivePlacementLocked(-90, session)
 		case "pdf.sign.sel_rot_right", "pdf.sign.insp_rot_right":
 			return u.rotateActivePlacementLocked(90, session)
 		case "pdf.sign.sel_dup", "pdf.sign.insp_dup":
 			return u.duplicateActivePlacementLocked(session)
-		case "pdf.sign.sel_all_pages", "pdf.sign.insp_all_pages":
+		case "pdf.sign.insp_all_pages":
 			return u.applyActivePlacementToAllPagesLocked(session)
 		case "pdf.sign.sel_del", "pdf.sign.insp_del":
 			return u.deleteActivePlacementLocked(session)
@@ -332,6 +430,8 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 			return u.recolorActivePlacementLocked(pdfeng.InkBlack, session)
 		case "pdf.sign.insp_ink_blue":
 			return u.recolorActivePlacementLocked(pdfeng.InkBlue, session)
+		case "pdf.sign.insp_ink_red":
+			return u.recolorActivePlacementLocked(pdfeng.InkRed, session)
 		case "pdf.sign.insp_crisp":
 			return u.toggleActivePlacementCrispLocked(session)
 		}
@@ -348,11 +448,13 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 			return true
 		}
 		if strings.HasPrefix(ev.Node, "pdf.sign.vault_use_") {
-			id := strings.TrimPrefix(ev.Node, "pdf.sign.vault_use_")
+			tok := strings.TrimPrefix(ev.Node, "pdf.sign.vault_use_")
+			id := u.resolveVaultTokenLocked(tok)
 			return u.placeVaultItemCenteredLocked(id, u.currentPage, session)
 		}
 		if strings.HasPrefix(ev.Node, "pdf.sign.vault_del_") {
-			id := strings.TrimPrefix(ev.Node, "pdf.sign.vault_del_")
+			tok := strings.TrimPrefix(ev.Node, "pdf.sign.vault_del_")
+			id := u.resolveVaultTokenLocked(tok)
 			if u.vault != nil {
 				_ = u.vault.Delete(id)
 				u.syncVaultAssetsLocked(session)
@@ -738,7 +840,7 @@ func (u *LiveUI) startSignExportLocked(outPath string, session *pluginapi.UISess
 	u.signExportErr = ""
 	u.signExportPath = outPath
 	u.signExportProgress = 5
-	u.signExportProgressMsg = "Signing PDF..."
+	u.signExportProgressMsg = u.t("pdfsign.signing_progress", "Signing PDF...")
 
 	inPath := u.signFile.Path
 	placementsCopy := make([]pdfeng.PlacedSignature, len(u.placements))
@@ -746,7 +848,9 @@ func (u *LiveUI) startSignExportLocked(outPath string, session *pluginapi.UISess
 	start := time.Now()
 	log.Info("sign export started", "file", filepath.Base(inPath), "placements", len(placementsCopy))
 
+	u.workerWG.Add(1)
 	go func() {
+		defer u.workerWG.Done()
 		defer cancel()
 		lastEmit := time.Now()
 		err := pdfeng.SignPDF(ctx, pdfeng.SignRequest{
@@ -774,18 +878,14 @@ func (u *LiveUI) startSignExportLocked(outPath string, session *pluginapi.UISess
 		})
 
 		u.mu.Lock()
-		if u.signExportGen != gen {
+		if u.signExportGen != gen || (u.sessionCtx != nil && u.sessionCtx.Err() != nil) {
 			u.mu.Unlock()
 			return
 		}
 		u.signExporting = false
 		u.signExportCancel = nil
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				u.signExportErr = u.t("pdf.canceled", "Signing canceled.")
-			} else {
-				u.signExportErr = err.Error()
-			}
+			u.signExportErr = u.mapPDFErrorLocked(err)
 			u.signExportProgress = 0
 			u.signExportProgressMsg = ""
 		} else {

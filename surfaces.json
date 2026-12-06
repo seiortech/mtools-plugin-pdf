@@ -42,7 +42,7 @@
         {
           "id": "sign",
           "label": "Sign PDF",
-          "fields": ["sign_file", "output_file"],
+          "fields": ["sign_file", "placements", "output_file"],
           "action": "sign"
         }
       ],
@@ -97,6 +97,12 @@
           "required": true
         },
         {
+          "id": "placements",
+          "kind": "text",
+          "label": "Signature Placements (JSON)",
+          "required": false
+        },
+        {
           "id": "output_file",
           "kind": "text",
           "label": "Output File Path",
@@ -138,7 +144,7 @@
         {
           "id": "sign",
           "label": "Sign PDF",
-          "inputs": ["sign_file", "output_file"]
+          "inputs": ["sign_file", "placements", "output_file"]
         },
         {
           "id": "fetch_pdfium",
@@ -150,7 +156,7 @@
         {
           "id": "soffice",
           "name": "LibreOffice",
-          "description": "Required for converting Office documents to PDF",
+          "description": "Local Office conversion engine (fallback on Windows/macOS, primary on Linux)",
           "install_url": "https://www.libreoffice.org"
         }
       ],

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	pdfeng "github.com/seiortech/mtools-plugin-pdf/internal/pdf"
 	"github.com/seiortech/mtools-sdk/i18n"
@@ -40,7 +41,10 @@ const (
 	defaultPageH         = 842.0
 	minZoomFactor        = 0.25
 	maxZoomFactor        = 3.0
-	defaultRailWidth     = 320.0
+	defaultRailWidth     = 340.0
+	minRailWidth         = 280.0
+	maxRailWidth         = 460.0
+	fileListPageSize     = 40
 	maxPagePNGCacheBytes = 32 << 20 // 32 MiB compressed PNG LRU in sidecar memory
 	maxOnDiskPageAssets  = 20       // bounded active page PNGs in $MTOOLS_UI_ASSETS
 	maxImageDirectCopy   = 2 << 20  // 2 MiB direct copy threshold for image previews
@@ -117,6 +121,7 @@ type LiveUI struct {
 	// Merge
 	mergeFiles      []liveFileItem
 	mergeOutputName string
+	mergeListPage   int
 
 	// Split / Extract
 	splitFile       *liveFileItem
@@ -130,16 +135,21 @@ type LiveUI struct {
 	// Images to PDF
 	imageFiles      []liveFileItem
 	imageOutputName string
+	imageListPage   int
 
 	// Office to PDF
 	officeFiles        []liveFileItem
 	officePreviewFiles []liveFileItem
+	officeListPage     int
 	sofficePath        string
 	officeEngine       pdfeng.OfficeEngine
 	officeStatus       pdfeng.OfficeEngineStatus
+	officeDetectGen    uint64
 
 	// Preview & viewport state
 	docGen             uint64
+	stageGen           uint64
+	probing            bool
 	previewPages       []previewPage
 	currentPage        int
 	zoom               float64
@@ -150,8 +160,11 @@ type LiveUI struct {
 	scrollY            float64
 	targetScrollY      float64
 	scrollSeq          uint64
+	scrollSmooth       bool
 	railWidth          float32
 	railCollapsed      bool
+	pageJumpExpanded   bool
+	workerWG           sync.WaitGroup
 
 	// Page PNG & on-disk asset cache (bounded LRU)
 	pagePNGCache     *pdfeng.PageBytesCache
@@ -166,23 +179,26 @@ type LiveUI struct {
 	assetSeq         int
 
 	// Output & job state
-	outputDir        string
-	inlineError      string
-	running          bool
-	progress         float64
-	progressMsg      string
-	resultMsg        string
-	resultOutputs    []string
-	resultAuthorized bool
-	jobCancel        context.CancelFunc
-	jobGen           uint64
-	lastGeneratedPDF string
+	outputDir              string
+	inlineError            string
+	running                bool
+	jobTab                 string
+	progress               float64
+	progressMsg            string
+	resultMsg              string
+	resultOutputs          []string
+	resultAuthorized       bool
+	jobCancel              context.CancelFunc
+	jobGen                 uint64
+	lastGeneratedPDF       string
+	lastGeneratedPDFExists bool
 
 	// Sign & Signature Studio state
 	signFile              *liveFileItem
 	vault                 *pdfeng.SignatureVault
 	vaultAssets           map[string]string
 	vaultFiles            map[string]string
+	vaultNodeTokens       map[string]string // sanitized node suffix -> actual vault item ID
 	placements            []pdfeng.PlacedSignature
 	placedAssets          map[string]string
 	placedVisKey          map[string]placedVisualKey
@@ -236,6 +252,7 @@ func NewLiveUI() *LiveUI {
 		previewRenderErr: make(map[pageAssetKey]string),
 		vaultAssets:      make(map[string]string),
 		vaultFiles:       make(map[string]string),
+		vaultNodeTokens:  make(map[string]string),
 		placedAssets:     make(map[string]string),
 		placedVisKey:     make(map[string]placedVisualKey),
 		visualAssets:     make(map[placedVisualKey]*sharedPlacedAsset),
@@ -291,6 +308,9 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 
 	if session != nil {
 		u.lastSession = session
+		if u.sessionCtx != nil {
+			u.sessionCtx = pluginapi.WithLogger(u.sessionCtx, session.Logger())
+		}
 	}
 	if params.Lang != "" {
 		u.lang = i18n.NormalizeLang(params.Lang)
@@ -321,7 +341,7 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 	for k, v := range params.Settings {
 		u.lastSettings[k] = v
 	}
-	u.applySettingsLocked(params.Settings)
+	u.applySettingsLocked(params.Settings, session)
 	if session != nil {
 		u.sharedTools = session.SharedTools()
 	} else {
@@ -334,15 +354,15 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 	u.initSignVaultLocked(session)
 	u.loggerLocked(session).Info("pdf live session opened",
 		"office_engine", string(u.officeEngine),
-		"detected_office", u.officeStatus.Summary(),
+		"lang", string(u.lang),
 	)
 
 	return u.buildTreeLocked(), nil
 }
 
-func (u *LiveUI) applySettingsLocked(settings map[string]string) {
+func (u *LiveUI) applySettingsLocked(settings map[string]string, session *pluginapi.UISession) {
 	if dir := strings.TrimSpace(settings["output_dir"]); dir != "" {
-		u.outputDir = expandHome(dir)
+		u.outputDir = pdfeng.ExpandHome(dir)
 	}
 	if u.outputDir == "" {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -350,9 +370,9 @@ func (u *LiveUI) applySettingsLocked(settings map[string]string) {
 		}
 	}
 	if sp := strings.TrimSpace(settings["soffice_path"]); sp != "" {
-		u.sofficePath = sp
+		u.sofficePath = pdfeng.ExpandHome(sp)
 	} else if sp := strings.TrimSpace(settings["helper_soffice"]); sp != "" {
-		u.sofficePath = sp
+		u.sofficePath = pdfeng.ExpandHome(sp)
 	} else if settings != nil {
 		if _, explicit := settings["soffice_path"]; explicit {
 			u.sofficePath = ""
@@ -366,7 +386,34 @@ func (u *LiveUI) applySettingsLocked(settings map[string]string) {
 	if v, ok := settings["pdfium_wasm_path"]; ok {
 		u.pdfiumCustomPath = strings.TrimSpace(v)
 	}
-	u.officeStatus = pdfeng.DetectOfficeEngines(u.sofficePath)
+	u.scheduleOfficeDetectLocked(session)
+}
+
+func (u *LiveUI) scheduleOfficeDetectLocked(session *pluginapi.UISession) {
+	u.officeDetectGen++
+	gen := u.officeDetectGen
+	sofficePath := u.sofficePath
+	if session == nil {
+		u.officeStatus = pdfeng.DetectOfficeEngines(sofficePath)
+		return
+	}
+	sCtx := u.sessionCtx
+	u.workerWG.Add(1)
+	go func() {
+		defer u.workerWG.Done()
+		st := pdfeng.DetectOfficeEngines(sofficePath)
+		u.mu.Lock()
+		if u.officeDetectGen != gen || (sCtx != nil && sCtx.Err() != nil) {
+			u.mu.Unlock()
+			return
+		}
+		u.officeStatus = st
+		activeOffice := u.activeTab == "office"
+		u.mu.Unlock()
+		if activeOffice {
+			_ = u.renderAndSend(session)
+		}
+	}()
 }
 
 func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
@@ -387,7 +434,7 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 		}
 	}
 	u.lastSettings = merged
-	u.applySettingsLocked(merged)
+	u.applySettingsLocked(merged, session)
 	u.configureRendererLocked(merged)
 	if ec, ok := u.renderer.(interface{ CheckEngine() error }); ok {
 		u.previewEngineErr = ec.CheckEngine()
@@ -453,8 +500,11 @@ func (u *LiveUI) configureRendererLocked(settings map[string]string) {
 
 func (u *LiveUI) Close(ctx context.Context) error {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.loggerLocked(u.lastSession).Info("pdf live session closed")
+	session := u.lastSession
+	u.loggerLocked(session).Info("pdf live session closing")
+	u.docGen++
+	u.stageGen++
+	u.officeDetectGen++
 	if u.zoomDebounce != nil {
 		u.zoomDebounce.Stop()
 		u.zoomDebounce = nil
@@ -475,11 +525,27 @@ func (u *LiveUI) Close(ctx context.Context) error {
 		u.sessionCancel()
 		u.sessionCancel = nil
 	}
-	u.closeStudioLocked(u.lastSession)
-	u.clearPageAssetsLocked(u.lastSession)
-	u.clearImageAssetsLocked(u.lastSession)
-	u.clearPlacementAssetsLocked(u.lastSession)
-	u.clearVaultAssetsLocked(u.lastSession)
+	u.closeStudioLocked(session)
+	u.mu.Unlock()
+
+	// Wait briefly outside u.mu for in-flight workers/renders before closing renderer & deleting assets.
+	done := make(chan struct{})
+	go func() {
+		u.workerWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		u.loggerLocked(session).Warn("close timed out waiting for workers")
+	}
+
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.clearPageAssetsLocked(session)
+	u.clearImageAssetsLocked(session)
+	u.clearPlacementAssetsLocked(session)
+	u.clearVaultAssetsLocked(session)
 	if u.pagePNGCache != nil {
 		u.pagePNGCache.Clear()
 	}
@@ -487,6 +553,25 @@ func (u *LiveUI) Close(ctx context.Context) error {
 		return cl.Close()
 	}
 	return nil
+}
+
+func (u *LiveUI) clearResultLocked() {
+	u.resultMsg = ""
+	u.resultOutputs = nil
+	u.resultAuthorized = false
+}
+
+func viewportBreakpointBand(w float64) int {
+	if w <= 0 {
+		return 2
+	}
+	if w < 720 {
+		return 0
+	}
+	if w < 1050 {
+		return 1
+	}
+	return 2
 }
 
 func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginapi.UISession) error {
@@ -502,16 +587,28 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 		} else {
 			shouldRender = false
 		}
-	case "root":
-		if ev.Kind == pluginapi.UIEventView {
+	case "root", "pdf.root":
+		switch ev.Kind {
+		case pluginapi.UIEventView:
 			var w, h int
 			if _, err := fmt.Sscanf(strings.TrimSpace(ev.Value), "%dx%d", &w, &h); err == nil && w > 0 && h > 0 {
+				oldBand := viewportBreakpointBand(u.viewportW)
+				oldW := u.viewportW
 				u.viewportW = float64(w)
 				u.viewportH = float64(h)
 				u.viewportFromScroll = false
+				newBand := viewportBreakpointBand(u.viewportW)
+				shouldRender = oldBand != newBand || (u.studio.open && math.Abs(oldW-u.viewportW) >= 16)
+			} else {
+				shouldRender = false
 			}
-			shouldRender = false
-		} else {
+		case pluginapi.UIEventShortcut:
+			if u.activeTab == "sign" && u.handleSignShortcutLocked(ev.Value, session) {
+				shouldRender = true
+			} else {
+				shouldRender = u.handleShortcutLocked(ev.Value, session)
+			}
+		default:
 			shouldRender = false
 		}
 	case "retry_pdfium":
@@ -544,23 +641,38 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 				targetPath = filepath.Join(os.TempDir(), "mtools-tools", "pdfium.wasm")
 			}
 			u.pdfiumDownloading = true
-			u.pdfiumDownloadMsg = "Downloading pdfium.wasm..."
+			u.pdfiumDownloadMsg = u.t("pdf.downloading_pdfium", "Downloading pdfium.wasm...")
 			u.pdfiumDownloadErr = ""
 			dlCtx := u.sessionCtx
 			if dlCtx == nil {
 				dlCtx = context.Background()
 			}
+			log := u.loggerLocked(session)
+			dlCtx = pluginapi.WithLogger(dlCtx, log)
+			u.workerWG.Add(1)
 			go func(dest string) {
+				defer u.workerWG.Done()
+				lastEmit := time.Now()
 				dlErr := pdfeng.DownloadPDFiumWASM(dlCtx, dest, func(_ float64, msg string) {
+					now := time.Now()
+					if now.Sub(lastEmit) < 100*time.Millisecond {
+						return
+					}
+					lastEmit = now
 					u.mu.Lock()
 					u.pdfiumDownloadMsg = msg
 					u.mu.Unlock()
 					_ = u.renderAndSend(session)
 				})
 				u.mu.Lock()
+				if u.sessionCtx != nil && u.sessionCtx.Err() != nil {
+					u.pdfiumDownloading = false
+					u.mu.Unlock()
+					return
+				}
 				u.pdfiumDownloading = false
 				if dlErr != nil {
-					u.pdfiumDownloadErr = dlErr.Error()
+					u.pdfiumDownloadErr = pluginapi.RedactString(dlErr.Error())
 					u.pdfiumDownloadMsg = ""
 				} else {
 					u.docGen++
@@ -592,13 +704,15 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 			}
 			u.activeTab = ev.Value
 			u.inlineError = ""
-			u.resultMsg = ""
-			u.resultOutputs = nil
-			u.resultAuthorized = false
+			u.clearResultLocked()
+			u.scrollSmooth = false
 			u.rebuildPreviewLocked(session, true)
+			u.loggerLocked(session).Debug("tab switched", "tab", u.activeTab)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.handoff_sign":
-		if ev.Kind == pluginapi.UIEventClick {
+		if ev.Kind == pluginapi.UIEventClick && !u.signExporting {
 			target := ""
 			if len(u.resultOutputs) == 1 && strings.EqualFold(filepath.Ext(u.resultOutputs[0]), ".pdf") {
 				target = u.resultOutputs[0]
@@ -608,24 +722,32 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 			if target != "" {
 				u.activeTab = "sign"
 				u.inlineError = ""
-				u.resultMsg = ""
-				u.resultOutputs = nil
-				u.resultAuthorized = false
-				u.loadSignPDFLocked(ctx, target, session)
+				u.clearResultLocked()
+				u.scrollSmooth = false
+				u.loadSignPDFAsyncLocked(ctx, target, session)
 			} else {
 				shouldRender = false
 			}
+		} else {
+			shouldRender = false
 		}
 	case "pdf.main_split":
 		if ev.Kind == pluginapi.UIEventResize {
-			if w, err := strconv.Atoi(strings.TrimSpace(ev.Value)); err == nil && w >= 240 && w <= 560 {
+			if w, err := strconv.Atoi(strings.TrimSpace(ev.Value)); err == nil {
+				if w < int(minRailWidth) {
+					w = int(minRailWidth)
+				} else if w > int(maxRailWidth) {
+					w = int(maxRailWidth)
+				}
 				u.railWidth = float32(w)
-				shouldRender = false
 			}
 		}
+		shouldRender = false
 	case "pdf.rail_toggle", "pdf.rail_expand":
 		if ev.Kind == pluginapi.UIEventClick {
 			u.railCollapsed = !u.railCollapsed
+		} else {
+			shouldRender = false
 		}
 	case "pdf.viewport":
 		switch ev.Kind {
@@ -637,54 +759,87 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 			shouldRender = false
 		}
 	case "pdf.page_prev":
-		if ev.Kind == pluginapi.UIEventClick && u.currentPage > 1 {
-			u.jumpToPageLocked(u.currentPage-1, session)
+		if ev.Kind == pluginapi.UIEventClick {
+			shouldRender = u.jumpToPageLocked(u.currentPage-1, session)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.page_next":
-		if ev.Kind == pluginapi.UIEventClick && u.currentPage < len(u.previewPages) {
-			u.jumpToPageLocked(u.currentPage+1, session)
+		if ev.Kind == pluginapi.UIEventClick {
+			shouldRender = u.jumpToPageLocked(u.currentPage+1, session)
+		} else {
+			shouldRender = false
+		}
+	case "pdf.page_jump_toggle":
+		if ev.Kind == pluginapi.UIEventClick {
+			u.pageJumpExpanded = !u.pageJumpExpanded
+		} else {
+			shouldRender = false
 		}
 	case "pdf.zoom_out":
 		if ev.Kind == pluginapi.UIEventClick {
-			u.setZoomLocked(u.effectiveZoomLocked()/1.2, session)
+			shouldRender = u.setZoomLocked(u.effectiveZoomLocked()/1.2, session)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.zoom_in":
 		if ev.Kind == pluginapi.UIEventClick {
-			u.setZoomLocked(u.effectiveZoomLocked()*1.2, session)
+			shouldRender = u.setZoomLocked(u.effectiveZoomLocked()*1.2, session)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.zoom_fit":
 		if ev.Kind == pluginapi.UIEventClick {
-			u.fitZoomLocked(session)
+			shouldRender = u.fitZoomLocked(session)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.merge.pick", "pdf.merge.empty_pick":
-		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" {
-			for _, p := range splitPickedPaths(ev.Value) {
-				u.mergeFiles = append(u.mergeFiles, u.makeItemLocked(ctx, p, session, false))
-			}
+		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" && !u.running {
 			u.inlineError = ""
-			u.resultMsg = ""
-			u.rebuildPreviewLocked(session, false)
+			u.clearResultLocked()
+			u.stageFilesLocked(ctx, "merge", splitPickedPaths(ev.Value), false, session)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.merge.clear":
 		if ev.Kind == pluginapi.UIEventClick && !u.running {
 			u.mergeFiles = nil
+			u.mergeListPage = 0
 			u.inlineError = ""
-			u.resultMsg = ""
+			u.clearResultLocked()
+			u.scrollSmooth = false
 			u.rebuildPreviewLocked(session, true)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.merge.outname":
-		if ev.Kind == pluginapi.UIEventChange {
+		if ev.Kind == pluginapi.UIEventChange && !u.running {
 			u.mergeOutputName = ev.Value
+		}
+		shouldRender = false
+	case "pdf.merge.prev_page":
+		if ev.Kind == pluginapi.UIEventClick && u.mergeListPage > 0 {
+			u.mergeListPage--
+		} else {
+			shouldRender = false
+		}
+	case "pdf.merge.next_page":
+		if ev.Kind == pluginapi.UIEventClick && (u.mergeListPage+1)*fileListPageSize < len(u.mergeFiles) {
+			u.mergeListPage++
+		} else {
 			shouldRender = false
 		}
 	case "pdf.split.pick", "pdf.split.empty_pick":
-		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" {
-			item := u.makeItemLocked(ctx, ev.Value, session, false)
-			u.splitFile = &item
+		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" && !u.running {
 			u.inlineError = ""
-			u.resultMsg = ""
-			u.rebuildPreviewLocked(session, true)
-			u.validateSplitInputsLocked()
+			u.clearResultLocked()
+			paths := splitPickedPaths(ev.Value)
+			if len(paths) > 0 {
+				u.stageFilesLocked(ctx, "split", paths[:1], false, session)
+			}
+		} else {
+			shouldRender = false
 		}
 	case "pdf.split.clear":
 		if ev.Kind == pluginapi.UIEventClick && !u.running {
@@ -693,104 +848,131 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 			u.splitRangeErr = ""
 			u.splitSpanErr = ""
 			u.inlineError = ""
-			u.resultMsg = ""
+			u.clearResultLocked()
+			u.scrollSmooth = false
 			u.rebuildPreviewLocked(session, true)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.split.mode":
-		if ev.Kind == pluginapi.UIEventSelect && ev.Value != "" {
+		if ev.Kind == pluginapi.UIEventSelect && ev.Value != "" && !u.running {
 			u.splitMode = ev.Value
 			u.inlineError = ""
 			u.validateSplitInputsLocked()
-		}
-	case "pdf.split.span":
-		if ev.Kind == pluginapi.UIEventChange {
-			u.splitSpan = ev.Value
-			u.validateSplitInputsLocked()
-		}
-	case "pdf.split.range":
-		if ev.Kind == pluginapi.UIEventChange {
-			u.splitPageRange = ev.Value
-			u.validateSplitInputsLocked()
-		}
-	case "pdf.split.outname":
-		if ev.Kind == pluginapi.UIEventChange {
-			u.splitOutputName = ev.Value
+		} else {
 			shouldRender = false
 		}
+	case "pdf.split.span":
+		if ev.Kind == pluginapi.UIEventChange && !u.running {
+			u.splitSpan = ev.Value
+			u.validateSplitInputsLocked()
+		} else {
+			shouldRender = false
+		}
+	case "pdf.split.range":
+		if ev.Kind == pluginapi.UIEventChange && !u.running {
+			u.splitPageRange = ev.Value
+			u.validateSplitInputsLocked()
+		} else {
+			shouldRender = false
+		}
+	case "pdf.split.outname":
+		if ev.Kind == pluginapi.UIEventChange && !u.running {
+			u.splitOutputName = ev.Value
+		}
+		shouldRender = false
 	case "pdf.images.pick", "pdf.images.empty_pick":
-		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" {
-			for _, p := range splitPickedPaths(ev.Value) {
-				u.imageFiles = append(u.imageFiles, u.makeItemLocked(ctx, p, session, true))
-			}
+		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" && !u.running {
 			u.inlineError = ""
-			u.resultMsg = ""
-			u.rebuildPreviewLocked(session, false)
+			u.clearResultLocked()
+			u.stageFilesLocked(ctx, "images", splitPickedPaths(ev.Value), true, session)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.images.clear":
 		if ev.Kind == pluginapi.UIEventClick && !u.running {
 			u.clearImageAssetsLocked(session)
 			u.imageFiles = nil
+			u.imageListPage = 0
 			u.inlineError = ""
-			u.resultMsg = ""
+			u.clearResultLocked()
+			u.scrollSmooth = false
 			u.rebuildPreviewLocked(session, true)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.images.outname":
-		if ev.Kind == pluginapi.UIEventChange {
+		if ev.Kind == pluginapi.UIEventChange && !u.running {
 			u.imageOutputName = ev.Value
+		}
+		shouldRender = false
+	case "pdf.images.prev_page":
+		if ev.Kind == pluginapi.UIEventClick && u.imageListPage > 0 {
+			u.imageListPage--
+		} else {
+			shouldRender = false
+		}
+	case "pdf.images.next_page":
+		if ev.Kind == pluginapi.UIEventClick && (u.imageListPage+1)*fileListPageSize < len(u.imageFiles) {
+			u.imageListPage++
+		} else {
 			shouldRender = false
 		}
 	case "pdf.office.pick", "pdf.office.empty_pick":
-		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" {
-			for _, p := range splitPickedPaths(ev.Value) {
-				u.officeFiles = append(u.officeFiles, u.makeItemLocked(ctx, p, session, false))
-			}
-			u.officePreviewFiles = nil
+		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" && !u.running {
 			u.inlineError = ""
-			u.resultMsg = ""
-			u.rebuildPreviewLocked(session, true)
+			u.clearResultLocked()
+			u.stageFilesLocked(ctx, "office", splitPickedPaths(ev.Value), false, session)
+		} else {
+			shouldRender = false
 		}
 	case "pdf.office.clear":
 		if ev.Kind == pluginapi.UIEventClick && !u.running {
 			u.officeFiles = nil
 			u.officePreviewFiles = nil
+			u.officeListPage = 0
 			u.inlineError = ""
-			u.resultMsg = ""
+			u.clearResultLocked()
+			u.scrollSmooth = false
 			u.rebuildPreviewLocked(session, true)
+		} else {
+			shouldRender = false
+		}
+	case "pdf.office.prev_page":
+		if ev.Kind == pluginapi.UIEventClick && u.officeListPage > 0 {
+			u.officeListPage--
+		} else {
+			shouldRender = false
+		}
+	case "pdf.office.next_page":
+		if ev.Kind == pluginapi.UIEventClick && (u.officeListPage+1)*fileListPageSize < len(u.officeFiles) {
+			u.officeListPage++
+		} else {
+			shouldRender = false
 		}
 	case "pdf.outdir":
-		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" {
-			u.outputDir = ev.Value
+		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" && !u.running {
+			u.outputDir = pdfeng.ExpandHome(ev.Value)
+		} else {
+			shouldRender = false
 		}
-	case "pdf.run":
-		if !u.running {
-			switch ev.Kind {
-			case pluginapi.UIEventChange:
-				if ev.Value != "" {
-					u.startJobLocked(ctx, session, ev.Value, true)
-				}
-			case pluginapi.UIEventClick:
-				u.startJobLocked(ctx, session, "", false)
-			}
+	case "pdf.run", "pdf.run_top":
+		if !u.running && ev.Kind == pluginapi.UIEventClick {
+			u.startJobLocked(ctx, session, "", false)
+		} else {
+			shouldRender = false
 		}
-	case "pdf.cancel":
+	case "pdf.cancel", "pdf.cancel_top":
 		if ev.Kind == pluginapi.UIEventClick && u.running && u.jobCancel != nil {
 			u.jobCancel()
-			u.progressMsg = u.t("pdf.canceled", "Canceling...")
+			u.progressMsg = u.t("pdf.canceling", "Canceling...")
+		} else {
+			shouldRender = false
 		}
 	case "pdf.dismiss_banner":
 		if ev.Kind == pluginapi.UIEventClick {
 			u.inlineError = ""
-			u.resultMsg = ""
-			u.resultOutputs = nil
-			u.resultAuthorized = false
-		}
-	case "pdf.root":
-		if ev.Kind == pluginapi.UIEventShortcut {
-			if u.activeTab == "sign" && u.handleSignShortcutLocked(ev.Value, session) {
-				shouldRender = true
-			} else {
-				shouldRender = u.handleShortcutLocked(ev.Value, session)
-			}
+			u.clearResultLocked()
 		} else {
 			shouldRender = false
 		}
@@ -819,37 +1001,46 @@ func (u *LiveUI) renderAndSend(session *pluginapi.UISession) error {
 	defer u.renderMu.Unlock()
 
 	u.mu.Lock()
+	if u.sessionCtx != nil && u.sessionCtx.Err() != nil {
+		u.mu.Unlock()
+		return nil
+	}
 	tree := u.buildTreeLocked()
 	u.mu.Unlock()
 
-	return session.Render(tree)
+	if err := session.Render(tree); err != nil {
+		u.loggerLocked(session).Error("live ui render failed", "rev", tree.Rev, "err", pluginapi.RedactString(err.Error()))
+		return err
+	}
+	return nil
 }
 
 func (u *LiveUI) handleShortcutLocked(val string, session *pluginapi.UISession) bool {
+	if u.studio.open {
+		if strings.EqualFold(val, "Escape") {
+			u.closeStudioLocked(session)
+			return true
+		}
+		if strings.EqualFold(val, "Cmd+Z") || strings.EqualFold(val, "Ctrl+Z") {
+			return u.handleStudioClickLocked("pdf.studio.undo", session)
+		}
+		return false
+	}
 	switch val {
 	case "ArrowLeft":
-		if u.currentPage > 1 {
-			u.jumpToPageLocked(u.currentPage-1, session)
-			return true
-		}
+		return u.jumpToPageLocked(u.currentPage-1, session)
 	case "ArrowRight":
-		if u.currentPage < len(u.previewPages) {
-			u.jumpToPageLocked(u.currentPage+1, session)
-			return true
-		}
+		return u.jumpToPageLocked(u.currentPage+1, session)
 	case "=":
-		u.setZoomLocked(u.effectiveZoomLocked()*1.2, session)
-		return true
+		return u.setZoomLocked(u.effectiveZoomLocked()*1.2, session)
 	case "-":
-		u.setZoomLocked(u.effectiveZoomLocked()/1.2, session)
-		return true
+		return u.setZoomLocked(u.effectiveZoomLocked()/1.2, session)
 	case "0":
-		u.fitZoomLocked(session)
-		return true
+		return u.fitZoomLocked(session)
 	case "Escape":
 		if u.inlineError != "" || u.resultMsg != "" {
 			u.inlineError = ""
-			u.resultMsg = ""
+			u.clearResultLocked()
 			return true
 		}
 	}
@@ -862,26 +1053,34 @@ func (u *LiveUI) handleDynamicEventLocked(ev pluginapi.UIEvent, session *plugina
 	}
 	if strings.HasPrefix(ev.Node, "rail_page_") {
 		if p, err := strconv.Atoi(strings.TrimPrefix(ev.Node, "rail_page_")); err == nil {
-			u.jumpToPageLocked(p, session)
-			return true
+			return u.jumpToPageLocked(p, session)
 		}
 		return false
 	}
 	if strings.HasPrefix(ev.Node, "page_") {
-		if p, err := strconv.Atoi(strings.TrimPrefix(ev.Node, "page_")); err == nil {
+		if p, err := strconv.Atoi(strings.TrimPrefix(ev.Node, "page_")); err == nil && p >= 1 && p <= len(u.previewPages) {
+			pageChanged := u.currentPage != p
 			u.currentPage = p
-			if u.activeTab == "split" && u.splitMode == "range" && len(u.previewPages) > 0 {
+			if pageChanged {
+				u.triggerVisiblePageRendersLocked(session)
+			}
+			if u.activeTab == "split" && u.splitMode == "range" && len(u.previewPages) > 0 && !u.running {
 				u.splitPageRange = togglePageInRange(u.splitPageRange, p, len(u.previewPages))
 				u.validateSplitInputsLocked()
+				return true
 			} else if u.activeTab == "sign" {
 				if u.activeSignID != "" {
 					u.activeSignID = ""
 					return true
 				}
-				return false
+				return pageChanged
 			}
-			return true
+			return pageChanged
 		}
+		return false
+	}
+
+	if u.running {
 		return false
 	}
 
@@ -934,9 +1133,17 @@ func (u *LiveUI) handleDynamicEventLocked(ev pluginapi.UIEvent, session *plugina
 			_ = os.Remove(filepath.Join(session.AssetsDir(), s[idx].AssetFile))
 		}
 		*list = append(s[:idx], s[idx+1:]...)
-		if u.activeTab == "office" {
+		if u.activeTab == "merge" && u.mergeListPage*fileListPageSize >= len(*list) && u.mergeListPage > 0 {
+			u.mergeListPage--
+		} else if u.activeTab == "images" && u.imageListPage*fileListPageSize >= len(*list) && u.imageListPage > 0 {
+			u.imageListPage--
+		} else if u.activeTab == "office" {
 			u.officePreviewFiles = nil
+			if u.officeListPage*fileListPageSize >= len(*list) && u.officeListPage > 0 {
+				u.officeListPage--
+			}
 		}
+		u.scrollSmooth = false
 		u.rebuildPreviewLocked(session, false)
 		return true
 	}
@@ -957,7 +1164,7 @@ func downscaleImageToMaxDim(src image.Image, maxDim int) image.Image {
 	return dst
 }
 
-func (u *LiveUI) makeItemLocked(ctx context.Context, path string, session *pluginapi.UISession, copyImageAsset bool) liveFileItem {
+func probeFileItem(ctx context.Context, renderer pdfeng.PageRenderer, path string, assetsDir string, copyImageAsset bool, nextSeq func() int) liveFileItem {
 	info, err := os.Stat(path)
 	sizeStr := ""
 	var fileSize int64
@@ -971,8 +1178,8 @@ func (u *LiveUI) makeItemLocked(ctx context.Context, path string, session *plugi
 		SizeStr:   sizeStr,
 		PageCount: -1,
 	}
-	if strings.EqualFold(filepath.Ext(path), ".pdf") && u.renderer != nil {
-		if dims, dimErr := pdfeng.AllPageDimensions(ctx, u.renderer, path); dimErr == nil && len(dims) > 0 {
+	if strings.EqualFold(filepath.Ext(path), ".pdf") && renderer != nil {
+		if dims, dimErr := pdfeng.AllPageDimensions(ctx, renderer, path); dimErr == nil && len(dims) > 0 {
 			item.PageCount = len(dims)
 			item.PageSizes = make([]pageSize, len(dims))
 			for i, d := range dims {
@@ -982,7 +1189,7 @@ func (u *LiveUI) makeItemLocked(ctx context.Context, path string, session *plugi
 				}
 				item.PageSizes[i] = pageSize{W: w, H: h}
 			}
-		} else if cnt, cntErr := u.renderer.PageCount(ctx, path); cntErr == nil && cnt > 0 {
+		} else if cnt, cntErr := renderer.PageCount(ctx, path); cntErr == nil && cnt > 0 {
 			item.PageCount = cnt
 			item.PageSizes = make([]pageSize, cnt)
 			for i := range item.PageSizes {
@@ -1000,26 +1207,26 @@ func (u *LiveUI) makeItemLocked(ctx context.Context, path string, session *plugi
 			}
 			_ = f.Close()
 		}
-		if session != nil && session.AssetsDir() != "" {
-			if fileSize > 0 && fileSize <= maxImageDirectCopy && cfgW <= maxImagePreviewDim && cfgH <= maxImagePreviewDim {
+		ext := strings.ToLower(filepath.Ext(path))
+		directSafeExt := ext == ".png" || ext == ".jpg" || ext == ".jpeg"
+		if assetsDir != "" && cfgW > 0 && cfgH > 0 {
+			if directSafeExt && fileSize > 0 && fileSize <= maxImageDirectCopy && cfgW <= maxImagePreviewDim && cfgH <= maxImagePreviewDim {
 				if data, readErr := os.ReadFile(path); readErr == nil && len(data) > 0 {
-					u.assetSeq++
-					name := fmt.Sprintf("img_%d%s", u.assetSeq, strings.ToLower(filepath.Ext(path)))
-					if writeAssetPNGBytes(session.AssetsDir(), name, data) == nil {
+					name := fmt.Sprintf("img_%d%s", nextSeq(), ext)
+					if writeAssetPNGBytes(assetsDir, name, data) == nil {
 						item.AssetRef = "asset:" + name
 						item.AssetFile = name
 					}
 				}
-			} else if int64(cfgW)*int64(cfgH) > 0 && int64(cfgW)*int64(cfgH) <= maxImageDecodePixels {
+			} else if int64(cfgW)*int64(cfgH) <= maxImageDecodePixels {
 				if f, openErr := os.Open(path); openErr == nil {
 					img, _, decErr := image.Decode(f)
 					_ = f.Close()
 					if decErr == nil && img != nil {
 						scaled := downscaleImageToMaxDim(img, maxImagePreviewDim)
 						if pngBytes, encErr := encodeAssetPNG(scaled); encErr == nil {
-							u.assetSeq++
-							name := fmt.Sprintf("img_%d.png", u.assetSeq)
-							if writeAssetPNGBytes(session.AssetsDir(), name, pngBytes) == nil {
+							name := fmt.Sprintf("img_%d.png", nextSeq())
+							if writeAssetPNGBytes(assetsDir, name, pngBytes) == nil {
 								item.AssetRef = "asset:" + name
 								item.AssetFile = name
 							}
@@ -1030,6 +1237,131 @@ func (u *LiveUI) makeItemLocked(ctx context.Context, path string, session *plugi
 		}
 	}
 	return item
+}
+
+func (u *LiveUI) makeItemLocked(ctx context.Context, path string, session *pluginapi.UISession, copyImageAsset bool) liveFileItem {
+	assetsDir := ""
+	if session != nil {
+		assetsDir = session.AssetsDir()
+	}
+	return probeFileItem(ctx, u.renderer, path, assetsDir, copyImageAsset, func() int {
+		u.assetSeq++
+		return u.assetSeq
+	})
+}
+
+func (u *LiveUI) stageFilesLocked(ctx context.Context, tab string, paths []string, copyImageAsset bool, session *pluginapi.UISession) {
+	if len(paths) == 0 {
+		return
+	}
+	u.stageGen++
+	gen := u.stageGen
+	assetsDir := ""
+	if session != nil {
+		assetsDir = session.AssetsDir()
+	}
+	renderer := u.renderer
+
+	applyItems := func(items []liveFileItem, skippedInvalid int) {
+		switch tab {
+		case "merge":
+			var valid []liveFileItem
+			for _, it := range items {
+				if it.PageCount <= 0 {
+					skippedInvalid++
+					continue
+				}
+				valid = append(valid, it)
+			}
+			u.mergeFiles = append(u.mergeFiles, valid...)
+			if skippedInvalid > 0 {
+				u.inlineError = u.t("pdf.err_invalid_pdf_skipped", "Some PDF files could not be opened or have no pages.")
+			}
+			u.scrollSmooth = false
+			u.rebuildPreviewLocked(session, false)
+		case "split":
+			if len(items) > 0 {
+				if items[0].PageCount <= 0 {
+					u.inlineError = u.t("pdf.sign_open_failed", "Failed to open PDF or PDF has no pages.")
+					return
+				}
+				u.splitFile = &items[0]
+				u.scrollSmooth = false
+				u.rebuildPreviewLocked(session, true)
+				u.validateSplitInputsLocked()
+			}
+		case "images":
+			var valid []liveFileItem
+			for _, it := range items {
+				if it.ImgW <= 0 || it.ImgH <= 0 {
+					skippedInvalid++
+					continue
+				}
+				valid = append(valid, it)
+			}
+			u.imageFiles = append(u.imageFiles, valid...)
+			if skippedInvalid > 0 {
+				u.inlineError = u.t("pdf.err_invalid_image_skipped", "Some image files could not be decoded.")
+			}
+			u.scrollSmooth = false
+			u.rebuildPreviewLocked(session, false)
+		case "office":
+			u.officeFiles = append(u.officeFiles, items...)
+			u.officePreviewFiles = nil
+			u.scrollSmooth = false
+			u.rebuildPreviewLocked(session, true)
+		}
+	}
+
+	// Unit tests without a session run inline for deterministic assertions.
+	if session == nil {
+		items := make([]liveFileItem, 0, len(paths))
+		for _, p := range paths {
+			items = append(items, u.makeItemLocked(ctx, p, nil, copyImageAsset))
+		}
+		applyItems(items, 0)
+		return
+	}
+
+	u.probing = true
+	baseCtx := u.sessionCtx
+	if baseCtx == nil {
+		baseCtx = ctx
+	}
+	log := u.loggerLocked(session)
+	probeCtx := pluginapi.WithLogger(baseCtx, log)
+	u.workerWG.Add(1)
+	go func() {
+		defer u.workerWG.Done()
+		items := make([]liveFileItem, 0, len(paths))
+		for _, p := range paths {
+			if probeCtx.Err() != nil {
+				break
+			}
+			it := probeFileItem(probeCtx, renderer, p, assetsDir, copyImageAsset, func() int {
+				u.mu.Lock()
+				u.assetSeq++
+				seq := u.assetSeq
+				u.mu.Unlock()
+				return seq
+			})
+			items = append(items, it)
+		}
+		u.mu.Lock()
+		if u.stageGen != gen || (u.sessionCtx != nil && u.sessionCtx.Err() != nil) {
+			for _, it := range items {
+				if it.AssetFile != "" && assetsDir != "" {
+					_ = os.Remove(filepath.Join(assetsDir, it.AssetFile))
+				}
+			}
+			u.mu.Unlock()
+			return
+		}
+		u.probing = false
+		applyItems(items, 0)
+		u.mu.Unlock()
+		_ = u.renderAndSend(session)
+	}()
 }
 
 func (u *LiveUI) rebuildPreviewLocked(session *pluginapi.UISession, resetScroll bool) {
@@ -1131,7 +1463,11 @@ func (u *LiveUI) computeFitZoomLocked() {
 		u.fitZoom = 1.0
 		return
 	}
-	first := u.previewPages[0]
+	idx := min(max(u.currentPage-1, 0), len(u.previewPages)-1)
+	refPage := u.previewPages[idx]
+	if refPage.W <= 0 {
+		refPage = u.previewPages[0]
+	}
 	railW := float64(u.railWidth)
 	if u.railCollapsed {
 		railW = 48
@@ -1141,13 +1477,13 @@ func (u *LiveUI) computeFitZoomLocked() {
 		vpW = 900
 	}
 	availW := vpW - 64
-	if !u.viewportFromScroll {
+	if !u.viewportFromScroll && vpW >= 720 {
 		availW -= railW
 	}
-	if availW < 320 {
-		availW = 500
+	if availW < 200 {
+		availW = 200
 	}
-	z := availW / first.W
+	z := availW / max(refPage.W, 1)
 	if z < 0.45 {
 		z = 0.45
 	} else if z > 1.6 {
@@ -1156,37 +1492,53 @@ func (u *LiveUI) computeFitZoomLocked() {
 	u.fitZoom = z
 }
 
-func (u *LiveUI) fitZoomLocked(session *pluginapi.UISession) {
+func (u *LiveUI) fitZoomLocked(session *pluginapi.UISession) bool {
 	u.computeFitZoomLocked()
-	u.setZoomLocked(u.fitZoom, session)
+	return u.setZoomLocked(u.fitZoom, session)
 }
 
-func (u *LiveUI) setZoomLocked(z float64, session *pluginapi.UISession) {
+func (u *LiveUI) setZoomLocked(z float64, session *pluginapi.UISession) bool {
+	if math.IsNaN(z) || math.IsInf(z, 0) || z <= 0 {
+		return false
+	}
 	if z < minZoomFactor {
 		z = minZoomFactor
 	} else if z > maxZoomFactor {
 		z = maxZoomFactor
 	}
 	if math.Abs(z-u.zoom) < 0.002 {
-		return
+		return false
 	}
 	u.zoom = z
 	if len(u.previewPages) == 0 {
-		return
+		return true
 	}
+	targetY := u.pageTopYLocked(u.currentPage) - 24
+	if targetY < 0 {
+		targetY = 0
+	}
+	if targetY > maxScrollTargetY {
+		targetY = maxScrollTargetY
+	}
+	u.targetScrollY = targetY
+	u.scrollSmooth = false
+	u.scrollSeq++
+
 	if u.zoomDebounce != nil {
 		u.zoomDebounce.Stop()
 	}
 	docGen := u.docGen
+	sCtx := u.sessionCtx
 	u.zoomDebounce = time.AfterFunc(100*time.Millisecond, func() {
 		u.mu.Lock()
-		if u.docGen != docGen || len(u.previewPages) == 0 {
+		if u.docGen != docGen || len(u.previewPages) == 0 || (sCtx != nil && sCtx.Err() != nil) {
 			u.mu.Unlock()
 			return
 		}
 		u.triggerVisiblePageRendersLocked(session)
 		u.mu.Unlock()
 	})
+	return true
 }
 
 func (u *LiveUI) effectiveZoomLocked() float64 {
@@ -1208,16 +1560,15 @@ func (u *LiveUI) pageTopYLocked(globalPage int) float64 {
 	return y
 }
 
-func (u *LiveUI) jumpToPageLocked(globalPage int, session *pluginapi.UISession) {
+func (u *LiveUI) jumpToPageLocked(globalPage int, session *pluginapi.UISession) bool {
 	if len(u.previewPages) == 0 {
-		return
+		return false
 	}
 	if globalPage < 1 {
 		globalPage = 1
 	} else if globalPage > len(u.previewPages) {
 		globalPage = len(u.previewPages)
 	}
-	u.currentPage = globalPage
 	targetY := u.pageTopYLocked(globalPage) - 24
 	if targetY < 0 {
 		targetY = 0
@@ -1225,9 +1576,15 @@ func (u *LiveUI) jumpToPageLocked(globalPage int, session *pluginapi.UISession) 
 	if targetY > maxScrollTargetY {
 		targetY = maxScrollTargetY
 	}
+	if u.currentPage == globalPage && math.Abs(u.targetScrollY-targetY) < 1.0 {
+		return false
+	}
+	u.currentPage = globalPage
 	u.scrollSeq++
+	u.scrollSmooth = true
 	u.targetScrollY = targetY
 	u.triggerVisiblePageRendersLocked(session)
+	return true
 }
 
 func (u *LiveUI) jumpToSourceIndexLocked(sourceIdx int, session *pluginapi.UISession) {
@@ -1262,13 +1619,19 @@ func (u *LiveUI) handleViewportScrollLocked(val string, session *pluginapi.UISes
 	if len(u.previewPages) <= 1 {
 		return false
 	}
-	focusY := sy + 200
-	if focusY < 0 {
-		focusY = 0
-	}
 	const pageGap = 24.0
 	const topPad = 24.0
 	z := u.effectiveZoomLocked()
+	firstPageH := float64(min(max(int(math.Round(u.previewPages[0].H*z)), 100), 8192))
+	vpH := u.viewportH
+	if vpH <= 0 {
+		vpH = 600
+	}
+	focusOffset := min(200.0, min(max(vpH*0.25, 24.0), firstPageH*0.5))
+	focusY := sy + focusOffset
+	if focusY < 0 {
+		focusY = 0
+	}
 	currY := topPad
 	found := 1
 	for i := 1; i <= len(u.previewPages); i++ {
@@ -1296,8 +1659,7 @@ func (u *LiveUI) handleViewportZoomLocked(val string, session *pluginapi.UISessi
 		return false
 	}
 	nextZoom := u.effectiveZoomLocked() * factor
-	u.setZoomLocked(nextZoom, session)
-	return true
+	return u.setZoomLocked(nextZoom, session)
 }
 
 func (u *LiveUI) isPageRenderWantedLocked(pdfPath string, pdfPage int, scale1000 int) bool {
@@ -1321,6 +1683,10 @@ func (u *LiveUI) isPageRenderWantedLocked(pdfPath string, pdfPage int, scale1000
 
 func (u *LiveUI) isAssetVisibleLocked(key pageAssetKey) bool {
 	if key.docGen != u.docGen || len(u.previewPages) == 0 {
+		return false
+	}
+	curScale1000 := int(math.Round(pdfeng.QuantizeRenderScale(u.effectiveZoomLocked()) * 1000))
+	if key.scale1000 != curScale1000 {
 		return false
 	}
 	start := max(u.currentPage-4, 1)
@@ -1369,6 +1735,9 @@ func (u *LiveUI) requestPageRenderLocked(pdfPath string, pdfPage int, scale floa
 	if u.inFlightRenders[key] {
 		return
 	}
+	if _, failed := u.previewRenderErr[key]; failed {
+		return
+	}
 
 	assetsDir := ""
 	if session != nil {
@@ -1383,11 +1752,14 @@ func (u *LiveUI) requestPageRenderLocked(pdfPath string, pdfPage int, scale floa
 		u.assetSeq++
 		fileName := fmt.Sprintf("page-%d-g%d-s%d-v%d.png", key.pageNum, key.docGen, key.scale1000, u.assetSeq)
 		docGen := u.docGen
+		sCtx := u.sessionCtx
+		u.workerWG.Add(1)
 		go func() {
+			defer u.workerWG.Done()
 			err := writeAssetPNGBytes(assetsDir, fileName, cachedPNG)
 			u.mu.Lock()
 			delete(u.inFlightRenders, key)
-			if err != nil || u.docGen != docGen {
+			if err != nil || u.docGen != docGen || (sCtx != nil && sCtx.Err() != nil) {
 				if err == nil {
 					_ = os.Remove(filepath.Join(assetsDir, fileName))
 				}
@@ -1409,7 +1781,11 @@ func (u *LiveUI) requestPageRenderLocked(pdfPath string, pdfPage int, scale floa
 	if rCtx == nil {
 		rCtx = context.Background()
 	}
+	rCtx = pluginapi.WithLogger(rCtx, u.loggerLocked(session))
+	sCtx := u.sessionCtx
+	u.workerWG.Add(1)
 	go func() {
+		defer u.workerWG.Done()
 		select {
 		case sem <- struct{}{}:
 		case <-rCtx.Done():
@@ -1433,14 +1809,14 @@ func (u *LiveUI) requestPageRenderLocked(pdfPath string, pdfPage int, scale floa
 		if err != nil {
 			u.mu.Lock()
 			delete(u.inFlightRenders, key)
-			if u.docGen != docGen || errors.Is(err, context.Canceled) {
+			if u.docGen != docGen || errors.Is(err, context.Canceled) || (sCtx != nil && sCtx.Err() != nil) {
 				u.mu.Unlock()
 				return
 			}
 			if errors.Is(err, pdfeng.ErrPDFiumMissing) || errors.Is(err, pdfeng.ErrPDFiumInvalid) || errors.Is(err, pdfeng.ErrNoPreviewEngine) {
 				u.previewEngineErr = err
 			} else {
-				u.previewRenderErr[key] = err.Error()
+				u.previewRenderErr[key] = pluginapi.RedactString(err.Error())
 			}
 			u.mu.Unlock()
 			_ = u.renderAndSend(session)
@@ -1475,7 +1851,7 @@ func (u *LiveUI) requestPageRenderLocked(pdfPath string, pdfPage int, scale floa
 
 		u.mu.Lock()
 		delete(u.inFlightRenders, key)
-		if u.docGen != docGen {
+		if u.docGen != docGen || (sCtx != nil && sCtx.Err() != nil) {
 			if fileName != "" && assetsDir != "" {
 				_ = os.Remove(filepath.Join(assetsDir, fileName))
 			}
@@ -1610,43 +1986,26 @@ func (u *LiveUI) defaultOutputPathLocked() string {
 	}
 }
 
-func (u *LiveUI) validateSplitInputsLocked() {
-	u.splitRangeErr = ""
-	u.splitSpanErr = ""
-	maxPage := 0
-	if u.splitFile != nil && u.splitFile.PageCount > 0 {
-		maxPage = u.splitFile.PageCount
-	}
-	if u.splitMode == "range" {
-		if strings.TrimSpace(u.splitPageRange) != "" {
-			if _, errMsg := validatePageRangeSpec(u.splitPageRange, maxPage); errMsg != "" {
-				u.splitRangeErr = errMsg
-			}
-		}
-	} else {
-		if _, errMsg := validateSplitSpanSpec(u.splitSpan); errMsg != "" {
-			u.splitSpanErr = errMsg
-		}
-	}
-}
-
 func (u *LiveUI) canRunLocked() bool {
-	if u.running {
+	if u.running || u.probing {
+		return false
+	}
+	if strings.TrimSpace(u.outputDir) == "" || !filepath.IsAbs(u.outputDir) {
 		return false
 	}
 	switch u.activeTab {
 	case "merge":
 		return len(u.mergeFiles) >= 2
 	case "split":
-		if u.splitFile == nil || u.splitFile.Path == "" {
+		if u.splitFile == nil || u.splitFile.Path == "" || u.splitFile.PageCount <= 0 {
 			return false
 		}
 		if u.splitMode == "range" {
 			maxPage := max(u.splitFile.PageCount, 0)
-			ranges, errMsg := validatePageRangeSpec(u.splitPageRange, maxPage)
+			ranges, errMsg := u.validatePageRange(u.splitPageRange, maxPage)
 			return errMsg == "" && len(ranges) > 0
 		}
-		_, errMsg := validateSplitSpanSpec(u.splitSpan)
+		_, errMsg := u.validateSplitSpan(u.splitSpan)
 		return errMsg == ""
 	case "images":
 		return len(u.imageFiles) >= 1
@@ -1657,12 +2016,82 @@ func (u *LiveUI) canRunLocked() bool {
 	}
 }
 
+func (u *LiveUI) validateSplitInputsLocked() {
+	u.splitRangeErr = ""
+	u.splitSpanErr = ""
+	maxPage := 0
+	if u.splitFile != nil && u.splitFile.PageCount > 0 {
+		maxPage = u.splitFile.PageCount
+	}
+	if u.splitMode == "range" {
+		if strings.TrimSpace(u.splitPageRange) != "" {
+			if _, errMsg := u.validatePageRange(u.splitPageRange, maxPage); errMsg != "" {
+				u.splitRangeErr = errMsg
+			}
+		}
+	} else {
+		if _, errMsg := u.validateSplitSpan(u.splitSpan); errMsg != "" {
+			u.splitSpanErr = errMsg
+		}
+	}
+}
+
+func (u *LiveUI) validateSplitSpan(raw string) (int, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 1, ""
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 1 {
+		return 0, u.t("pdf.err_split_span", "Pages per file must be a whole number >= 1.")
+	}
+	return n, ""
+}
+
+func (u *LiveUI) validatePageRange(raw string, maxPage int) ([]string, string) {
+	parts := parsePageRanges(raw)
+	if len(parts) == 0 {
+		return nil, ""
+	}
+	for _, part := range parts {
+		if strings.Contains(part, "-") {
+			bounds := strings.Split(part, "-")
+			if len(bounds) != 2 {
+				return nil, fmt.Sprintf(u.t("pdf.err_range_syntax", "Invalid page range %q. Use e.g. 1-3, 5."), part)
+			}
+			sStr := strings.TrimSpace(bounds[0])
+			eStr := strings.TrimSpace(bounds[1])
+			start, e1 := strconv.Atoi(sStr)
+			end, e2 := strconv.Atoi(eStr)
+			if e1 != nil || e2 != nil || start < 1 || end < 1 {
+				return nil, fmt.Sprintf(u.t("pdf.err_range_min", "Invalid page range %q. Page numbers must be >= 1."), part)
+			}
+			if maxPage > 0 && (start > maxPage || end > maxPage) {
+				return nil, fmt.Sprintf(u.t("pdf.err_range_bounds", "Page range %q exceeds document length (%d pages)."), part, maxPage)
+			}
+			continue
+		}
+		p, err := strconv.Atoi(part)
+		if err != nil || p < 1 {
+			return nil, fmt.Sprintf(u.t("pdf.err_page_syntax", "Invalid page number %q. Use e.g. 1-3, 5."), part)
+		}
+		if maxPage > 0 && p > maxPage {
+			return nil, fmt.Sprintf(u.t("pdf.err_page_bounds", "Page %d exceeds document length (%d pages)."), p, maxPage)
+		}
+	}
+	return parts, ""
+}
+
 func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISession, explicitOutFile string, authorized bool) {
+	if strings.TrimSpace(u.outputDir) == "" || !filepath.IsAbs(u.outputDir) {
+		u.inlineError = u.t("pdf.err_output_dir", "Choose a valid output folder first.")
+		return
+	}
 	var pdfJob pdfeng.PDFJob
 	switch u.activeTab {
 	case "merge":
 		if len(u.mergeFiles) < 2 {
-			u.inlineError = "Select at least two PDF files to merge."
+			u.inlineError = u.t("pdf.err_need_two_pdfs", "Select at least two PDF files to merge.")
 			return
 		}
 		outFile := explicitOutFile
@@ -1680,14 +2109,14 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 		}
 	case "split":
 		if u.splitFile == nil || u.splitFile.Path == "" {
-			u.inlineError = "Select a PDF file first."
+			u.inlineError = u.t("pdf.err_select_pdf", "Select a PDF file first.")
 			return
 		}
 		if u.splitMode == "range" {
-			ranges, errMsg := validatePageRangeSpec(u.splitPageRange, max(u.splitFile.PageCount, 0))
+			ranges, errMsg := u.validatePageRange(u.splitPageRange, max(u.splitFile.PageCount, 0))
 			if errMsg != "" || len(ranges) == 0 {
 				if errMsg == "" {
-					errMsg = "Enter a valid page selection (e.g. 1-3, 5)."
+					errMsg = u.t("pdf.err_enter_range", "Enter a valid page selection (e.g. 1-3, 5).")
 				}
 				u.splitRangeErr = errMsg
 				u.inlineError = errMsg
@@ -1704,7 +2133,7 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 				PageRanges: ranges,
 			}
 		} else {
-			span, errMsg := validateSplitSpanSpec(u.splitSpan)
+			span, errMsg := u.validateSplitSpan(u.splitSpan)
 			if errMsg != "" {
 				u.splitSpanErr = errMsg
 				u.inlineError = errMsg
@@ -1719,7 +2148,7 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 		}
 	case "images":
 		if len(u.imageFiles) == 0 {
-			u.inlineError = "Select at least one image."
+			u.inlineError = u.t("pdf.err_need_image", "Select at least one image.")
 			return
 		}
 		outFile := explicitOutFile
@@ -1737,7 +2166,7 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 		}
 	case "office":
 		if len(u.officeFiles) == 0 {
-			u.inlineError = "Select at least one Office document."
+			u.inlineError = u.t("pdf.err_need_office", "Select at least one Office document.")
 			return
 		}
 		inFiles := make([]string, len(u.officeFiles))
@@ -1765,26 +2194,42 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 	curGen := u.jobGen
 	u.jobCancel = cancel
 	u.running = true
+	u.jobTab = u.activeTab
 	u.inlineError = ""
-	u.resultMsg = ""
-	u.resultOutputs = nil
+	u.clearResultLocked()
 	u.resultAuthorized = authorized
 	u.progress = 5
-	u.progressMsg = "Starting…"
+	u.progressMsg = u.t("pdf.starting", "Starting...")
 
+	renderer := u.renderer
+	u.workerWG.Add(1)
 	go func() {
+		defer u.workerWG.Done()
 		defer cancel()
+		lastEmit := time.Now()
 		res, err := pdfJob.Run(jobCtx, func(pr job.Progress) {
+			now := time.Now()
+			if now.Sub(lastEmit) < 100*time.Millisecond && pr.Done < 99 {
+				return
+			}
+			lastEmit = now
 			u.mu.Lock()
 			if u.jobGen != curGen {
 				u.mu.Unlock()
 				return
 			}
-			u.progress = pr.Done
+			u.progress = min(max(pr.Done, 0), 100)
 			u.progressMsg = pr.Message
 			u.mu.Unlock()
 			_ = u.renderAndSend(session)
 		})
+
+		var converted []liveFileItem
+		if err == nil && pdfJob.Op == pdfeng.OpOffice && len(res.Outputs) > 0 {
+			for _, outPDF := range res.Outputs {
+				converted = append(converted, probeFileItem(jobCtx, renderer, outPDF, "", false, nil))
+			}
+		}
 
 		u.mu.Lock()
 		if u.jobGen != curGen {
@@ -1794,11 +2239,7 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 		u.running = false
 		u.jobCancel = nil
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, job.ErrCanceled) {
-				u.inlineError = u.t("pdf.canceled", "Operation canceled.")
-			} else {
-				u.inlineError = err.Error()
-			}
+			u.inlineError = u.mapPDFErrorLocked(err)
 			u.progress = 0
 			u.progressMsg = ""
 		} else {
@@ -1806,10 +2247,11 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 			u.resultOutputs = res.Outputs
 			if len(res.Outputs) == 1 && strings.EqualFold(filepath.Ext(res.Outputs[0]), ".pdf") {
 				u.lastGeneratedPDF = res.Outputs[0]
+				u.lastGeneratedPDFExists = true
 			}
 			u.resultMsg = res.Summary
 			if u.resultMsg == "" {
-				u.resultMsg = u.t("pdf.complete", "Completed.")
+				u.resultMsg = u.t("pdf.complete", "Completed")
 			}
 			if u.history != nil && len(res.Outputs) > 0 {
 				_ = u.history.Add(pdfeng.HistoryItem{
@@ -1821,13 +2263,12 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 					CompletedAt: time.Now(),
 				})
 			}
-			if pdfJob.Op == pdfeng.OpOffice && len(res.Outputs) > 0 {
-				var converted []liveFileItem
-				for _, outPDF := range res.Outputs {
-					converted = append(converted, u.makeItemLocked(jobCtx, outPDF, session, false))
-				}
+			if pdfJob.Op == pdfeng.OpOffice && len(converted) > 0 {
 				u.officePreviewFiles = converted
-				u.rebuildPreviewLocked(session, true)
+				if u.activeTab == "office" {
+					u.scrollSmooth = false
+					u.rebuildPreviewLocked(session, true)
+				}
 			}
 		}
 		u.mu.Unlock()
@@ -1905,9 +2346,57 @@ func writeAssetPNG(assetsDir, fileName string, img image.Image) error {
 	return writeAssetPNGBytes(assetsDir, fileName, data)
 }
 
+func safeUIText(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxBytes))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' {
+			r = ' '
+		} else if r < 0x20 || r == 0x7f || r == utf8.RuneError {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			out := b.String()
+			for len(out)+3 > maxBytes && len(out) > 0 {
+				_, sz := utf8.DecodeLastRuneInString(out)
+				out = out[:len(out)-sz]
+			}
+			return out + "..."
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func safeNodeIDToken(id string) string {
+	var b strings.Builder
+	b.Grow(min(len(id), 24))
+	for i := 0; i < len(id) && b.Len() < 24; i++ {
+		c := id[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "item"
+	}
+	return b.String()
+}
+
 func normalizePDFName(raw, fallback string) string {
 	outName := strings.TrimSpace(raw)
-	if outName == "" {
+	outName = strings.ReplaceAll(outName, `\`, "/")
+	outName = filepath.Base(outName)
+	outName = strings.TrimSpace(outName)
+	if outName == "" || outName == "." || outName == ".." || strings.ContainsAny(outName, "/\\") {
 		outName = fallback
 	}
 	if !strings.HasSuffix(strings.ToLower(outName), ".pdf") {
@@ -1934,52 +2423,6 @@ func parsePageRanges(raw string) []string {
 		}
 	}
 	return out
-}
-
-func validateSplitSpanSpec(raw string) (int, string) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 1, ""
-	}
-	n, err := strconv.Atoi(trimmed)
-	if err != nil || n < 1 {
-		return 0, "Pages per file must be a whole number >= 1."
-	}
-	return n, ""
-}
-
-func validatePageRangeSpec(raw string, maxPage int) ([]string, string) {
-	parts := parsePageRanges(raw)
-	if len(parts) == 0 {
-		return nil, ""
-	}
-	for _, part := range parts {
-		if strings.Contains(part, "-") {
-			bounds := strings.Split(part, "-")
-			if len(bounds) != 2 {
-				return nil, fmt.Sprintf("Invalid page range %q. Use e.g. 1-3, 5.", part)
-			}
-			sStr := strings.TrimSpace(bounds[0])
-			eStr := strings.TrimSpace(bounds[1])
-			start, e1 := strconv.Atoi(sStr)
-			end, e2 := strconv.Atoi(eStr)
-			if e1 != nil || e2 != nil || start < 1 || end < 1 {
-				return nil, fmt.Sprintf("Invalid page range %q. Page numbers must be >= 1.", part)
-			}
-			if maxPage > 0 && (start > maxPage || end > maxPage) {
-				return nil, fmt.Sprintf("Page range %q exceeds document length (%d pages).", part, maxPage)
-			}
-			continue
-		}
-		p, err := strconv.Atoi(part)
-		if err != nil || p < 1 {
-			return nil, fmt.Sprintf("Invalid page number %q. Use e.g. 1-3, 5.", part)
-		}
-		if maxPage > 0 && p > maxPage {
-			return nil, fmt.Sprintf("Page %d exceeds document length (%d pages).", p, maxPage)
-		}
-	}
-	return parts, ""
 }
 
 func parseIncludedPages(raw string, maxPage int) map[int]bool {
@@ -2049,12 +2492,7 @@ func formatPageRun(start, end int) string {
 }
 
 func expandHome(p string) string {
-	if strings.HasPrefix(p, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, p[2:])
-		}
-	}
-	return p
+	return pdfeng.ExpandHome(p)
 }
 
 func formatLiveFileSize(bytes int64) string {

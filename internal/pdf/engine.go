@@ -9,34 +9,136 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 var (
 	ErrEmptyInput       = errors.New("no input files provided")
+	ErrMissingOutput    = errors.New("missing output path")
 	ErrInvalidRange     = errors.New("invalid page selection range")
 	ErrMissingSoffice   = errors.New("libreoffice (soffice) executable not found")
 	ErrConversionFailed = errors.New("office conversion failed")
+	ErrUnknownAction    = errors.New("unknown action")
+	ErrUnsupportedTool  = errors.New("unsupported tool")
 )
 
 // For test overriding
-var lookPath = exec.LookPath
+var (
+	lookPath    = exec.LookPath
+	statSoffice = os.Stat
+)
+
+// ExpandHome expands a leading ~, ~/ or ~\ to the user's home directory.
+func ExpandHome(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return home
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func filterNonEmptyPaths(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func isPDFPasswordErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, pdfcpu.ErrWrongPassword) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "encrypted") || strings.Contains(lower, "password")
+}
 
 // MergePDFs merges input PDFs. pdfcpu stages the output before replacing it.
 func MergePDFs(ctx context.Context, inFiles []string, outFile string) error {
-	if len(inFiles) == 0 {
+	cleanIn := filterNonEmptyPaths(inFiles)
+	if len(cleanIn) == 0 {
 		return ErrEmptyInput
+	}
+	if strings.TrimSpace(outFile) == "" {
+		return ErrMissingOutput
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	log := pluginapi.LoggerFromContext(ctx).With("component", "engine", "op", "merge")
+	start := time.Now()
 	if err := os.MkdirAll(filepath.Dir(outFile), 0755); err != nil {
 		return fmt.Errorf("create destination directory: %w", err)
 	}
-	return api.MergeCreateFile(ctx, inFiles, outFile, false, model.NewStatelessConfiguration())
+	err := api.MergeCreateFile(ctx, cleanIn, outFile, false, model.NewStatelessConfiguration())
+	if err != nil {
+		if isPDFPasswordErr(err) {
+			return fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+		}
+		log.Error("merge failed", "files", len(cleanIn), "err", pluginapi.RedactString(err.Error()))
+		return err
+	}
+	log.Debug("merge completed", "files", len(cleanIn), "out", filepath.Base(outFile), "duration_ms", time.Since(start).Milliseconds())
+	return nil
+}
+
+// naturalLess compares strings so embedded numbers sort numerically (e.g. doc_2.pdf < doc_10.pdf).
+func naturalLess(a, b string) bool {
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		ca, cb := a[i], b[j]
+		da, db := unicode.IsDigit(rune(ca)), unicode.IsDigit(rune(cb))
+		if da && db {
+			ea := i
+			for ea < len(a) && unicode.IsDigit(rune(a[ea])) {
+				ea++
+			}
+			eb := j
+			for eb < len(b) && unicode.IsDigit(rune(b[eb])) {
+				eb++
+			}
+			na, errA := strconv.Atoi(a[i:ea])
+			nb, errB := strconv.Atoi(b[j:eb])
+			if errA == nil && errB == nil && na != nb {
+				return na < nb
+			}
+			if a[i:ea] != b[j:eb] {
+				return a[i:ea] < b[j:eb]
+			}
+			i, j = ea, eb
+			continue
+		}
+		if ca != cb {
+			return ca < cb
+		}
+		i++
+		j++
+	}
+	return len(a) < len(b)
 }
 
 // SplitPDF splits a PDF into chunks of span pages (one page when span <= 0).
@@ -44,12 +146,17 @@ func MergePDFs(ctx context.Context, inFiles []string, outFile string) error {
 // so failures/cancellations cannot pollute outDir and pre-existing files are
 // never reported as outputs of this operation.
 func SplitPDF(ctx context.Context, inFile string, outDir string, span int) ([]string, error) {
-	if inFile == "" {
+	if strings.TrimSpace(inFile) == "" {
 		return nil, ErrEmptyInput
+	}
+	if strings.TrimSpace(outDir) == "" {
+		return nil, ErrMissingOutput
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	log := pluginapi.LoggerFromContext(ctx).With("component", "engine", "op", "split")
+	start := time.Now()
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return nil, fmt.Errorf("create destination directory: %w", err)
 	}
@@ -63,6 +170,10 @@ func SplitPDF(ctx context.Context, inFile string, outDir string, span int) ([]st
 	defer os.RemoveAll(staging)
 
 	if err := api.SplitFile(ctx, inFile, staging, span, model.NewStatelessConfiguration()); err != nil {
+		if isPDFPasswordErr(err) {
+			return nil, fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+		}
+		log.Error("split failed", "file", filepath.Base(inFile), "err", pluginapi.RedactString(err.Error()))
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -79,49 +190,85 @@ func SplitPDF(ctx context.Context, inFile string, outDir string, span int) ([]st
 			names = append(names, entry.Name())
 		}
 	}
-	sort.Strings(names)
+	sort.Slice(names, func(i, j int) bool {
+		return naturalLess(names[i], names[j])
+	})
 
 	outputs := make([]string, 0, len(names))
+	cleanupPublished := func() {
+		for _, p := range outputs {
+			_ = os.Remove(p)
+		}
+	}
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
+			cleanupPublished()
 			return nil, err
 		}
 		src := filepath.Join(staging, name)
 		dst := filepath.Join(outDir, name)
 		if err := replaceFileAtomic(src, dst); err != nil {
+			cleanupPublished()
 			return nil, fmt.Errorf("publish split output %s: %w", name, err)
 		}
 		outputs = append(outputs, dst)
 	}
+	log.Debug("split completed", "file", filepath.Base(inFile), "chunks", len(outputs), "duration_ms", time.Since(start).Milliseconds())
 	return outputs, nil
 }
 
 // ExtractPages collects a page selection into a PDF, preserving the old output on failure.
 func ExtractPages(ctx context.Context, inFile string, outFile string, selectedPages []string) error {
-	if inFile == "" {
+	if strings.TrimSpace(inFile) == "" {
 		return ErrEmptyInput
 	}
-	if len(selectedPages) == 0 {
+	cleanPages := make([]string, 0, len(selectedPages))
+	for _, p := range selectedPages {
+		if t := strings.TrimSpace(p); t != "" {
+			cleanPages = append(cleanPages, t)
+		}
+	}
+	if len(cleanPages) == 0 {
 		return ErrInvalidRange
+	}
+	if strings.TrimSpace(outFile) == "" {
+		return ErrMissingOutput
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	log := pluginapi.LoggerFromContext(ctx).With("component", "engine", "op", "extract")
+	start := time.Now()
 	if err := os.MkdirAll(filepath.Dir(outFile), 0755); err != nil {
 		return fmt.Errorf("create destination directory: %w", err)
 	}
-	return api.CollectFile(ctx, inFile, outFile, selectedPages, model.NewStatelessConfiguration())
+	err := api.CollectFile(ctx, inFile, outFile, cleanPages, model.NewStatelessConfiguration())
+	if err != nil {
+		if isPDFPasswordErr(err) {
+			return fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+		}
+		log.Error("extract failed", "file", filepath.Base(inFile), "err", pluginapi.RedactString(err.Error()))
+		return err
+	}
+	log.Debug("extract completed", "file", filepath.Base(inFile), "out", filepath.Base(outFile), "duration_ms", time.Since(start).Milliseconds())
+	return nil
 }
 
 // ImagesToPDF replaces rather than appends to an existing output. Stage in the
 // destination filesystem so errors/cancellation cannot destroy the previous PDF.
 func ImagesToPDF(ctx context.Context, imgFiles []string, outFile string) error {
-	if len(imgFiles) == 0 {
+	cleanImgs := filterNonEmptyPaths(imgFiles)
+	if len(cleanImgs) == 0 {
 		return ErrEmptyInput
+	}
+	if strings.TrimSpace(outFile) == "" {
+		return ErrMissingOutput
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	log := pluginapi.LoggerFromContext(ctx).With("component", "engine", "op", "images")
+	start := time.Now()
 	dir := filepath.Dir(outFile)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("create destination directory: %w", err)
@@ -132,18 +279,23 @@ func ImagesToPDF(ctx context.Context, imgFiles []string, outFile string) error {
 	}
 	defer os.RemoveAll(staging)
 	tempFile := filepath.Join(staging, "output.pdf")
-	if err := api.ImportImagesFile(ctx, imgFiles, tempFile, nil, model.NewStatelessConfiguration()); err != nil {
+	if err := api.ImportImagesFile(ctx, cleanImgs, tempFile, nil, model.NewStatelessConfiguration()); err != nil {
+		log.Error("images to pdf failed", "images", len(cleanImgs), "err", pluginapi.RedactString(err.Error()))
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return replaceFileAtomic(tempFile, outFile)
+	if err := replaceFileAtomic(tempFile, outFile); err != nil {
+		return err
+	}
+	log.Debug("images to pdf completed", "images", len(cleanImgs), "out", filepath.Base(outFile), "duration_ms", time.Since(start).Milliseconds())
+	return nil
 }
 
 // GetPageCount uses stateless configuration instead of pdfcpu's user config directory.
 func GetPageCount(ctx context.Context, inFile string) (int, error) {
-	if inFile == "" {
+	if strings.TrimSpace(inFile) == "" {
 		return 0, ErrEmptyInput
 	}
 	if err := ctx.Err(); err != nil {
@@ -154,13 +306,21 @@ func GetPageCount(ctx context.Context, inFile string) (int, error) {
 		return 0, err
 	}
 	defer f.Close()
-	return api.PageCount(ctx, f, model.NewStatelessConfiguration())
+	n, err := api.PageCount(ctx, f, model.NewStatelessConfiguration())
+	if err != nil {
+		if isPDFPasswordErr(err) {
+			return 0, fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+		}
+		return 0, err
+	}
+	return n, nil
 }
 
 // FindSofficePath attempts to locate the LibreOffice soffice binary.
 func FindSofficePath(customPath string) (string, error) {
+	customPath = ExpandHome(customPath)
 	if customPath != "" {
-		info, err := os.Stat(customPath)
+		info, err := statSoffice(customPath)
 		if err == nil && !info.IsDir() {
 			return customPath, nil
 		}
@@ -171,10 +331,12 @@ func FindSofficePath(customPath string) (string, error) {
 	case "darwin":
 		candidates := []string{
 			"/Applications/LibreOffice.app/Contents/MacOS/soffice",
-			filepath.Join(os.Getenv("HOME"), "Applications/LibreOffice.app/Contents/MacOS/soffice"),
+		}
+		if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+			candidates = append(candidates, filepath.Join(home, "Applications/LibreOffice.app/Contents/MacOS/soffice"))
 		}
 		for _, c := range candidates {
-			if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			if info, err := statSoffice(c); err == nil && !info.IsDir() {
 				return c, nil
 			}
 		}
@@ -184,7 +346,7 @@ func FindSofficePath(customPath string) (string, error) {
 			`C:\Program Files (x86)\LibreOffice\program\soffice.exe`,
 		}
 		for _, c := range candidates {
-			if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			if info, err := statSoffice(c); err == nil && !info.IsDir() {
 				return c, nil
 			}
 		}

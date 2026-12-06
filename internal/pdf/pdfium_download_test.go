@@ -69,8 +69,14 @@ func TestDownloadPDFiumWASMSuccessAndBadChecksum(t *testing.T) {
 	}
 
 	invalidTarget := filepath.Join(dir, "tools", "invalid.wasm")
-	err = DownloadPDFiumWASMWithClient(context.Background(), client, "https://example.invalid/not-wasm.bin", "", invalidTarget, nil)
+	err = DownloadPDFiumWASMWithClient(context.Background(), client, "https://example.invalid/not-wasm.bin", validHash, invalidTarget, nil)
 	if !errors.Is(err, ErrPDFiumDownloadInvalid) {
 		t.Fatalf("expected ErrPDFiumDownloadInvalid, got %v", err)
+	}
+
+	emptySHATarget := filepath.Join(dir, "tools", "emptysha.wasm")
+	err = DownloadPDFiumWASMWithClient(context.Background(), client, "https://example.invalid/valid.wasm", "", emptySHATarget, nil)
+	if !errors.Is(err, ErrPDFiumDownloadChecksum) {
+		t.Fatalf("expected ErrPDFiumDownloadChecksum for empty sha, got %v", err)
 	}
 }
