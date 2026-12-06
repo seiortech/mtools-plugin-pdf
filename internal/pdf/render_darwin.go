@@ -4,6 +4,7 @@ package pdf
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"math"
@@ -13,8 +14,6 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
-	"github.com/pdfcpu/pdfcpu/pkg/api"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
 
 type cgRect struct {
