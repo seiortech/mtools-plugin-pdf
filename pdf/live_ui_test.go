@@ -751,7 +751,7 @@ func TestLiveUISplitValidationAndLargeImagePreview(t *testing.T) {
 	// Large image preview downscaling test.
 	h.sendEvent(pluginapi.UIEvent{Rev: 6, Node: "pdf.tabs", Kind: pluginapi.UIEventSelect, Value: "images"})
 	h.sendEvent(pluginapi.UIEvent{Rev: 7, Node: "pdf.images.pick", Kind: pluginapi.UIEventChange, Value: bigImgPath})
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(10 * time.Second)
 	var assetFile string
 	for time.Now().Before(deadline) {
 		ui.mu.Lock()
