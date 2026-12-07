@@ -474,30 +474,31 @@ func (u *LiveUI) buildStatusBannerLocked() *pluginapi.UINode {
 	}
 	if u.resultMsg != "" && u.activeTab != "sign" {
 		var actButtons []pluginapi.UINode
-		if len(u.resultOutputs) > 0 && isSafeAbsPath(u.resultOutputs[0]) && (u.resultAuthorized || u.outputDir != "") {
-			outPath := safeUIText(u.resultOutputs[0], 1024)
-			actButtons = append(actButtons, liveNode("pdf.reveal_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-				Label:       u.t("pdf.btn_reveal", "Reveal in Folder"),
-				Variant:     "secondary",
-				ShellAction: "reveal",
-				ShellPath:   outPath,
-				Height:      36,
-			}))
-			if len(u.resultOutputs) == 1 {
-				actButtons = append(actButtons, liveNode("pdf.open_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-					Label:       u.t("pdf.btn_open", "Open PDF"),
-					Variant:     "primary",
-					ShellAction: "open",
+		if len(u.resultOutputs) > 0 && (u.resultAuthorized || u.outputDir != "") {
+			if outPath, ok := pluginapi.SafeShellPath(u.resultOutputs[0]); ok {
+				actButtons = append(actButtons, liveNode("pdf.reveal_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:       u.t("pdf.btn_reveal", "Reveal in Folder"),
+					Variant:     "secondary",
+					ShellAction: pluginapi.ShellActionReveal,
 					ShellPath:   outPath,
 					Height:      36,
 				}))
-				if strings.EqualFold(filepath.Ext(outPath), ".pdf") {
-					actButtons = append(actButtons, liveNode("pdf.handoff_sign", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-						Label:   u.t("pdf.btn_sign_handoff", "Sign PDF"),
-						Variant: "secondary",
-						Icon:    "signature",
-						Height:  36,
+				if len(u.resultOutputs) == 1 {
+					actButtons = append(actButtons, liveNode("pdf.open_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+						Label:       u.t("pdf.btn_open", "Open PDF"),
+						Variant:     "primary",
+						ShellAction: pluginapi.ShellActionOpen,
+						ShellPath:   outPath,
+						Height:      36,
 					}))
+					if strings.EqualFold(filepath.Ext(outPath), ".pdf") {
+						actButtons = append(actButtons, liveNode("pdf.handoff_sign", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+							Label:   u.t("pdf.btn_sign_handoff", "Sign PDF"),
+							Variant: "secondary",
+							Icon:    "signature",
+							Height:  36,
+						}))
+					}
 				}
 			}
 		}
@@ -551,10 +552,6 @@ func dividerNode(id string) pluginapi.UINode {
 		Height:  2,
 		Surface: "ground",
 	})
-}
-
-func isSafeAbsPath(p string) bool {
-	return p != "" && len(p) <= 1024 && filepath.IsAbs(p) && filepath.Clean(p) == p
 }
 
 func (u *LiveUI) mapPDFErrorLocked(err error) string {

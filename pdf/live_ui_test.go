@@ -780,3 +780,130 @@ func TestLiveUISplitValidationAndLargeImagePreview(t *testing.T) {
 		t.Fatalf("expected preview downscaled <=%dpx, got %dx%d", maxImagePreviewDim, cfg.Width, cfg.Height)
 	}
 }
+
+func TestLiveUIShellActionSafePathGuardsAndSettings(t *testing.T) {
+	dir := t.TempDir()
+	uncleanPDF := filepath.Join(dir, "sub") + string(filepath.Separator) + ".." + string(filepath.Separator) + "out.pdf"
+	cleanPDF := filepath.Clean(uncleanPDF)
+	tooLongPDF := filepath.Join(dir, strings.Repeat("p", 1100)+".pdf")
+	ctrlPDF := filepath.Join(dir, "bad\x00out.pdf")
+
+	u := NewLiveUI()
+	defer func() { _ = u.Close(context.Background()) }()
+
+	// Verify host-expanded output_dir and Windows ~\ expansion.
+	hostOut := filepath.Join(dir, "HostUser", "Downloads")
+	u.mu.Lock()
+	u.dataDir = dir
+	u.lastSettings = map[string]string{"output_dir": hostOut}
+	u.applySettingsLocked(u.lastSettings, nil)
+	gotOut := u.outputDir
+	u.mu.Unlock()
+	if gotOut != hostOut {
+		t.Fatalf("outputDir = %q, want %q", gotOut, hostOut)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		u.mu.Lock()
+		u.applySettingsLocked(map[string]string{"output_dir": `~\Downloads`}, nil)
+		gotTilde := u.outputDir
+		u.mu.Unlock()
+		if gotTilde != filepath.Join(home, "Downloads") {
+			t.Fatalf("outputDir(~\\Downloads) = %q, want %q", gotTilde, filepath.Join(home, "Downloads"))
+		}
+	}
+
+	// Standard result banner: invalid paths omit reveal/open and tree stays valid.
+	for _, bad := range []string{"relative/out.pdf", tooLongPDF, ctrlPDF} {
+		u.mu.Lock()
+		u.activeTab = "merge"
+		u.outputDir = dir
+		u.resultMsg = "Done"
+		u.resultOutputs = []string{bad}
+		u.resultAuthorized = true
+		tr := u.buildTreeLocked()
+		u.mu.Unlock()
+		if err := tr.Validate(); err != nil {
+			t.Fatalf("Validate failed for bad result output %q: %v", bad, err)
+		}
+		if _, ok := findNode(tr.Root, "pdf.reveal_btn"); ok {
+			t.Fatalf("pdf.reveal_btn should not render for invalid path %q", bad)
+		}
+		if _, ok := findNode(tr.Root, "pdf.open_btn"); ok {
+			t.Fatalf("pdf.open_btn should not render for invalid path %q", bad)
+		}
+	}
+
+	// Standard result banner: unclean absolute path is cleaned and validated.
+	u.mu.Lock()
+	u.activeTab = "merge"
+	u.outputDir = dir
+	u.resultMsg = "Done"
+	u.resultOutputs = []string{uncleanPDF}
+	u.resultAuthorized = true
+	tr := u.buildTreeLocked()
+	u.mu.Unlock()
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("Validate failed for unclean abs result output: %v", err)
+	}
+	for id, wantAction := range map[string]string{
+		"pdf.reveal_btn": pluginapi.ShellActionReveal,
+		"pdf.open_btn":   pluginapi.ShellActionOpen,
+	} {
+		n, ok := findNode(tr.Root, id)
+		if !ok {
+			t.Fatalf("expected %s node", id)
+		}
+		props, err := pluginapi.DecodeProps[pluginapi.UIButtonProps](n)
+		if err != nil {
+			t.Fatalf("DecodeProps(%s): %v", id, err)
+		}
+		if props.ShellAction != wantAction || props.ShellPath != cleanPDF {
+			t.Fatalf("%s got ShellAction=%q ShellPath=%q, want %q %q", id, props.ShellAction, props.ShellPath, wantAction, cleanPDF)
+		}
+	}
+
+	// Sign export banner: invalid paths omit reveal/open; unclean abs path is cleaned.
+	for _, bad := range []string{"relative/signed.pdf", tooLongPDF, ctrlPDF} {
+		u.mu.Lock()
+		u.activeTab = "sign"
+		u.signExportDone = true
+		u.signExportPath = bad
+		tr = u.buildTreeLocked()
+		u.mu.Unlock()
+		if err := tr.Validate(); err != nil {
+			t.Fatalf("Validate failed for bad sign export path %q: %v", bad, err)
+		}
+		if _, ok := findNode(tr.Root, "pdf.sign.reveal_pdf_btn"); ok {
+			t.Fatalf("pdf.sign.reveal_pdf_btn should not render for invalid path %q", bad)
+		}
+		if _, ok := findNode(tr.Root, "pdf.sign.open_signed_pdf_btn"); ok {
+			t.Fatalf("pdf.sign.open_signed_pdf_btn should not render for invalid path %q", bad)
+		}
+	}
+
+	u.mu.Lock()
+	u.activeTab = "sign"
+	u.signExportDone = true
+	u.signExportPath = uncleanPDF
+	tr = u.buildTreeLocked()
+	u.mu.Unlock()
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("Validate failed for unclean abs sign export path: %v", err)
+	}
+	for id, wantAction := range map[string]string{
+		"pdf.sign.reveal_pdf_btn":      pluginapi.ShellActionReveal,
+		"pdf.sign.open_signed_pdf_btn": pluginapi.ShellActionOpen,
+	} {
+		n, ok := findNode(tr.Root, id)
+		if !ok {
+			t.Fatalf("expected %s node", id)
+		}
+		props, err := pluginapi.DecodeProps[pluginapi.UIButtonProps](n)
+		if err != nil {
+			t.Fatalf("DecodeProps(%s): %v", id, err)
+		}
+		if props.ShellAction != wantAction || props.ShellPath != cleanPDF {
+			t.Fatalf("%s got ShellAction=%q ShellPath=%q, want %q %q", id, props.ShellAction, props.ShellPath, wantAction, cleanPDF)
+		}
+	}
+}

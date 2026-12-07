@@ -362,10 +362,10 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 
 func (u *LiveUI) applySettingsLocked(settings map[string]string, session *pluginapi.UISession) {
 	if dir := strings.TrimSpace(settings["output_dir"]); dir != "" {
-		u.outputDir = pdfeng.ExpandHome(dir)
+		u.outputDir = filepath.Clean(pdfeng.ExpandHome(dir))
 	}
 	if u.outputDir == "" {
-		if home, err := os.UserHomeDir(); err == nil {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			u.outputDir = filepath.Join(home, "Downloads")
 		}
 	}
@@ -427,6 +427,9 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 			if json.Unmarshal(raw, &parsed) == nil {
 				for k, v := range parsed {
 					if s, ok := v.(string); ok {
+						if k == "output_dir" && shouldKeepExpandedDir(merged[k], s) {
+							continue
+						}
 						merged[k] = s
 					}
 				}
@@ -951,8 +954,8 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 			shouldRender = false
 		}
 	case "pdf.outdir":
-		if ev.Kind == pluginapi.UIEventChange && ev.Value != "" && !u.running {
-			u.outputDir = pdfeng.ExpandHome(ev.Value)
+		if ev.Kind == pluginapi.UIEventChange && strings.TrimSpace(ev.Value) != "" && !u.running {
+			u.outputDir = filepath.Clean(pdfeng.ExpandHome(ev.Value))
 		} else {
 			shouldRender = false
 		}
@@ -2493,6 +2496,32 @@ func formatPageRun(start, end int) string {
 
 func expandHome(p string) string {
 	return pdfeng.ExpandHome(p)
+}
+
+func isTildePath(p string) bool {
+	p = strings.TrimSpace(p)
+	return p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)
+}
+
+// shouldKeepExpandedDir avoids clobbering a host-expanded absolute output_dir
+// with an empty string or matching unexpanded tilde path read from disk.
+func shouldKeepExpandedDir(existing, incoming string) bool {
+	existing = strings.TrimSpace(existing)
+	if existing == "" || !filepath.IsAbs(existing) {
+		return false
+	}
+	incoming = strings.TrimSpace(incoming)
+	if incoming == "" {
+		return true
+	}
+	if !isTildePath(incoming) {
+		return false
+	}
+	suffix := strings.TrimPrefix(filepath.ToSlash(incoming), "~")
+	if suffix == "" || suffix == "/" {
+		return true
+	}
+	return strings.HasSuffix(strings.ToLower(filepath.ToSlash(filepath.Clean(existing))), strings.ToLower(suffix))
 }
 
 func formatLiveFileSize(bytes int64) string {

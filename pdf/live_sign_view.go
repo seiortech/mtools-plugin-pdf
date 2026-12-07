@@ -309,20 +309,19 @@ func (u *LiveUI) buildSignExportBannerLocked() *pluginapi.UINode {
 	}
 	if u.signExportDone && u.signExportPath != "" {
 		var actButtons []pluginapi.UINode
-		if isSafeAbsPath(u.signExportPath) {
-			safeOut := safeUIText(u.signExportPath, 1024)
+		if safeOut, ok := pluginapi.SafeShellPath(u.signExportPath); ok {
 			actButtons = append(actButtons,
 				liveNode("pdf.sign.reveal_pdf_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:       u.t("pdfsign.reveal_in_folder", "Reveal in Folder"),
 					Variant:     "secondary",
-					ShellAction: "reveal",
+					ShellAction: pluginapi.ShellActionReveal,
 					ShellPath:   safeOut,
 					Height:      36,
 				}),
 				liveNode("pdf.sign.open_signed_pdf_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:       u.t("pdfsign.open_signed_pdf", "Open Signed PDF"),
 					Variant:     "primary",
-					ShellAction: "open",
+					ShellAction: pluginapi.ShellActionOpen,
 					ShellPath:   safeOut,
 					Height:      36,
 				}),
