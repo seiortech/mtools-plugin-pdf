@@ -3,31 +3,11 @@ package pdf
 import (
 	"context"
 	"errors"
-	"image"
 	"image/color"
-	"image/png"
 	"os"
 	"path/filepath"
 	"testing"
 )
-
-func createTestPNG(t *testing.T, path string, c color.Color) {
-	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, 100, 100))
-	for y := 0; y < 100; y++ {
-		for x := 0; x < 100; x++ {
-			img.Set(x, y, c)
-		}
-	}
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if err := png.Encode(f, img); err != nil {
-		t.Fatal(err)
-	}
-}
 
 // Recovered from e605af4: exercise actual PDFs, not mocked engine results.
 func TestPDFOperations(t *testing.T) {

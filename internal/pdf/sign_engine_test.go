@@ -14,16 +14,6 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
 
-func createSolidTestImage(w, h int, c color.Color) image.Image {
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.Set(x, y, c)
-		}
-	}
-	return img
-}
-
 func TestSignPDFSuccess(t *testing.T) {
 	tmpDir := t.TempDir()
 	inPDF := filepath.Join(tmpDir, "input.pdf")

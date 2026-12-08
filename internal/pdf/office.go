@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -130,7 +131,7 @@ func ResolveOfficeBackend(engine OfficeEngine, ext string, status OfficeEngineSt
 		if app == "" {
 			return "", fmt.Errorf("%w: Microsoft Office cannot convert %s", ErrUnsupportedFormat, ext)
 		}
-		if !containsString(status.MSOfficeApps, app) {
+		if !slices.Contains(status.MSOfficeApps, app) {
 			return "", fmt.Errorf("%w: Microsoft %s is not installed", ErrMissingOfficeEngine, app)
 		}
 		return OfficeEngineMSOffice, nil
@@ -143,7 +144,7 @@ func ResolveOfficeBackend(engine OfficeEngine, ext string, status OfficeEngineSt
 		if app == "" {
 			return "", fmt.Errorf("%w: Apple iWork cannot convert %s (use LibreOffice for OpenDocument files)", ErrUnsupportedFormat, ext)
 		}
-		if !containsString(status.IWorkApps, app) {
+		if !slices.Contains(status.IWorkApps, app) {
 			return "", fmt.Errorf("%w: Apple %s is not installed", ErrMissingOfficeEngine, app)
 		}
 		return OfficeEngineAppleIWork, nil
@@ -158,14 +159,14 @@ func resolveAutoOfficeBackend(ext string, status OfficeEngineStatus, goos string
 	case "windows":
 		// Prefer Microsoft Office for native MS formats; LibreOffice for ODF or fallback.
 		if isNativeMSOfficeExt(ext) {
-			if app := msOfficeAppForExt(ext); app != "" && containsString(status.MSOfficeApps, app) {
+			if app := msOfficeAppForExt(ext); app != "" && slices.Contains(status.MSOfficeApps, app) {
 				return OfficeEngineMSOffice, nil
 			}
 		}
 		if status.LibreOfficePath != "" {
 			return OfficeEngineLibreOffice, nil
 		}
-		if app := msOfficeAppForExt(ext); app != "" && containsString(status.MSOfficeApps, app) {
+		if app := msOfficeAppForExt(ext); app != "" && slices.Contains(status.MSOfficeApps, app) {
 			return OfficeEngineMSOffice, nil
 		}
 		return "", fmt.Errorf("%w: %w", ErrMissingOfficeEngine, ErrMissingSoffice)
@@ -173,7 +174,7 @@ func resolveAutoOfficeBackend(ext string, status OfficeEngineStatus, goos string
 	case "darwin":
 		// Native iWork documents (.pages/.numbers/.key) prefer Apple iWork first.
 		if isNativeIWorkExt(ext) {
-			if app := iWorkAppForExt(ext); app != "" && containsString(status.IWorkApps, app) {
+			if app := iWorkAppForExt(ext); app != "" && slices.Contains(status.IWorkApps, app) {
 				return OfficeEngineAppleIWork, nil
 			}
 		}
@@ -183,7 +184,7 @@ func resolveAutoOfficeBackend(ext string, status OfficeEngineStatus, goos string
 		}
 		// Fallback to Apple iWork (Pages/Numbers/Keynote) for supported formats.
 		if app := iWorkAppForExt(ext); app != "" {
-			if containsString(status.IWorkApps, app) {
+			if slices.Contains(status.IWorkApps, app) {
 				return OfficeEngineAppleIWork, nil
 			}
 			return "", fmt.Errorf("%w: install LibreOffice or Apple %s to convert %s", ErrMissingOfficeEngine, app, ext)
@@ -243,15 +244,6 @@ func iWorkAppForExt(ext string) string {
 	default:
 		return ""
 	}
-}
-
-func containsString(items []string, target string) bool {
-	for _, it := range items {
-		if it == target {
-			return true
-		}
-	}
-	return false
 }
 
 // ConvertOfficeToPDFWithSpec converts an Office or iWork document to PDF using

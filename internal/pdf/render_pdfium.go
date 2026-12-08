@@ -29,10 +29,7 @@ import (
 	"github.com/tetratelabs/wazero/experimental"
 )
 
-const (
-	pdfiumHiDPIFactor = defaultHiDPIFactor
-	pdfiumMaxDimPx    = defaultRenderMaxDimPx
-)
+const pdfiumMaxDimPx = defaultRenderMaxDimPx
 
 var wasmMagic = []byte{0x00, 'a', 's', 'm'}
 

@@ -1,37 +1,16 @@
-package pdf_test
+package pdf
 
 import (
-	"bytes"
 	"encoding/json"
-	"image"
-	"image/color"
-	"image/png"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/seiortech/mtools-plugin-pdf/internal/pdf"
 )
-
-func createDummyPNG(t *testing.T, w, h int) []byte {
-	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.Set(x, y, color.RGBA{R: 31, G: 40, B: 34, A: 255})
-		}
-	}
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
 
 func TestSignatureVaultMax10AndPersistence(t *testing.T) {
 	tmpDir := t.TempDir()
-	v := pdf.NewSignatureVault(tmpDir)
+	v := NewSignatureVault(tmpDir)
 
 	if cnt := v.Count(); cnt != 0 {
 		t.Fatalf("expected 0 items, got %d", cnt)
@@ -55,7 +34,7 @@ func TestSignatureVaultMax10AndPersistence(t *testing.T) {
 
 	// 11th save must fail with ErrVaultFull
 	_, err := v.Save("Sig 11", "drawn", 100, 50, dummy)
-	if err != pdf.ErrVaultFull {
+	if err != ErrVaultFull {
 		t.Fatalf("expected ErrVaultFull on 11th save, got: %v", err)
 	}
 
@@ -86,7 +65,7 @@ func TestSignatureVaultMax10AndPersistence(t *testing.T) {
 	}
 
 	// Test persistence across instances
-	v2 := pdf.NewSignatureVault(tmpDir)
+	v2 := NewSignatureVault(tmpDir)
 	if v2.Count() != 10 {
 		t.Fatalf("expected reloaded vault to have 10 items, got %d", v2.Count())
 	}
@@ -99,7 +78,7 @@ func TestSignatureVaultMax10AndPersistence(t *testing.T) {
 func TestSignatureVaultLegacyMigration(t *testing.T) {
 	root := t.TempDir()
 	legacyRoot := filepath.Join(root, "com.mtools.pdfsign")
-	legacyVault := pdf.NewSignatureVault(legacyRoot)
+	legacyVault := NewSignatureVault(legacyRoot)
 	dummy := createDummyPNG(t, 80, 40)
 
 	it1, err := legacyVault.Save("Legacy 1", "drawn", 80, 40, dummy)
@@ -115,7 +94,7 @@ func TestSignatureVaultLegacyMigration(t *testing.T) {
 
 	// 1. Migrate into empty target vault.
 	targetRoot := filepath.Join(root, "com.mtools.pdf")
-	v := pdf.NewSignatureVault(targetRoot)
+	v := NewSignatureVault(targetRoot)
 	n, err := v.MigrateLegacyVaultIfEmpty(legacySigDir)
 	if err != nil {
 		t.Fatalf("MigrateLegacyVaultIfEmpty failed: %v", err)
@@ -142,14 +121,14 @@ func TestSignatureVaultLegacyMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(badRoot, "good_1.png"), dummy, 0600)
-	badItems := []pdf.SignatureItem{
+	badItems := []SignatureItem{
 		{ID: "../escape", Name: "Bad", SourceKind: "drawn", Width: 10, Height: 10, CreatedAt: time.Now()},
 		{ID: "good_1", Name: "Good", SourceKind: "drawn", Width: 80, Height: 40, CreatedAt: time.Now()},
 	}
 	rawIdx, _ := json.Marshal(badItems)
 	_ = os.WriteFile(filepath.Join(badRoot, "index.json"), rawIdx, 0600)
 
-	v3 := pdf.NewSignatureVault(filepath.Join(root, "com.mtools.pdf.3"))
+	v3 := NewSignatureVault(filepath.Join(root, "com.mtools.pdf.3"))
 	n3, err := v3.MigrateLegacyVaultIfEmpty(badRoot)
 	if err != nil || n3 != 1 {
 		t.Fatalf("expected only 1 valid migrated item, got n=%d err=%v", n3, err)
@@ -159,7 +138,7 @@ func TestSignatureVaultLegacyMigration(t *testing.T) {
 	}
 
 	// 4. Missing legacy dir is a silent no-op.
-	v4 := pdf.NewSignatureVault(filepath.Join(root, "com.mtools.pdf.4"))
+	v4 := NewSignatureVault(filepath.Join(root, "com.mtools.pdf.4"))
 	if n4, err := v4.MigrateLegacyVaultIfEmpty(filepath.Join(root, "does-not-exist", "signatures")); err != nil || n4 != 0 {
 		t.Fatalf("expected missing legacy dir to return 0, nil; got n=%d err=%v", n4, err)
 	}

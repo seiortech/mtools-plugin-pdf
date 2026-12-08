@@ -132,16 +132,6 @@ func createMinimalTestPDF(t *testing.T, path string) {
 	}
 }
 
-func createSignatureNRGBA(c color.NRGBA) *image.NRGBA {
-	img := image.NewNRGBA(image.Rect(0, 0, 40, 20))
-	for y := 5; y < 15; y++ {
-		for x := 5; x < 35; x++ {
-			img.SetNRGBA(x, y, c)
-		}
-	}
-	return img
-}
-
 func TestSignPDFResignAndInPlaceOverwriteAndRejectsNaN(t *testing.T) {
 	dir := t.TempDir()
 	pdfPath := filepath.Join(dir, "doc.pdf")

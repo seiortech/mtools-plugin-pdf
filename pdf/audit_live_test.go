@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"image"
-	"image/color"
 	"os"
 	"path/filepath"
 	"strings"
@@ -259,5 +258,4 @@ func TestLiveUII18nParityAndNoMissingKeys(t *testing.T) {
 	if idLoc.Strings["pdfsign.tool_undo"] == idLoc.Strings["pdf.btn_cancel"] {
 		t.Fatalf("Indonesian undo (%q) collides with cancel (%q)", idLoc.Strings["pdfsign.tool_undo"], idLoc.Strings["pdf.btn_cancel"])
 	}
-	_ = color.NRGBA{}
 }

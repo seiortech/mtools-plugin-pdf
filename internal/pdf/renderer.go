@@ -131,21 +131,140 @@ func MakePageCacheKey(pdfPath string, pageNum int, scale float64) PageCacheKey {
 	return key
 }
 
+type pageLRU[V any] struct {
+	mu         sync.Mutex
+	capacity   int
+	initMapCap int
+	maxBytes   int64
+	curBytes   int64
+	rejectOver bool
+	items      map[PageCacheKey]*list.Element
+	evictList  *list.List
+}
+
+type pageLRUEntry[V any] struct {
+	key   PageCacheKey
+	val   V
+	bytes int64
+}
+
+func initPageLRU[V any](capacity, initMapCap int, maxBytes int64, rejectOver bool) pageLRU[V] {
+	return pageLRU[V]{
+		capacity:   capacity,
+		initMapCap: initMapCap,
+		maxBytes:   maxBytes,
+		rejectOver: rejectOver,
+		items:      make(map[PageCacheKey]*list.Element, initMapCap),
+		evictList:  list.New(),
+	}
+}
+
+func (c *pageLRU[V]) get(pdfPath string, pageNum int, scale float64) (V, bool) {
+	key := MakePageCacheKey(pdfPath, pageNum, scale)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if elem, ok := c.items[key]; ok {
+		c.evictList.MoveToFront(elem)
+		return elem.Value.(*pageLRUEntry[V]).val, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (c *pageLRU[V]) getNearest(pdfPath string, pageNum int) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for elem := c.evictList.Front(); elem != nil; elem = elem.Next() {
+		entry := elem.Value.(*pageLRUEntry[V])
+		if entry.key.PDFPath == pdfPath && entry.key.PageNum == pageNum {
+			return entry.val, true
+		}
+	}
+	var zero V
+	return zero, false
+}
+
+func (c *pageLRU[V]) put(pdfPath string, pageNum int, scale float64, val V, sz int64) {
+	key := MakePageCacheKey(pdfPath, pageNum, scale)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.rejectOver && sz > c.maxBytes {
+		return
+	}
+
+	if elem, ok := c.items[key]; ok {
+		c.evictList.MoveToFront(elem)
+		entry := elem.Value.(*pageLRUEntry[V])
+		c.curBytes -= entry.bytes
+		entry.val = val
+		entry.bytes = sz
+		c.curBytes += sz
+		c.evictLocked(elem)
+		return
+	}
+
+	elem := c.evictList.PushFront(&pageLRUEntry[V]{key: key, val: val, bytes: sz})
+	c.items[key] = elem
+	c.curBytes += sz
+	c.evictLocked(elem)
+}
+
+func (c *pageLRU[V]) evictLocked(keep *list.Element) {
+	for c.evictList.Len() > 1 && ((c.capacity > 0 && c.evictList.Len() > c.capacity) || c.curBytes > c.maxBytes) {
+		oldest := c.evictList.Back()
+		if oldest == nil || oldest == keep {
+			break
+		}
+		entry := oldest.Value.(*pageLRUEntry[V])
+		c.evictList.Remove(oldest)
+		delete(c.items, entry.key)
+		c.curBytes -= entry.bytes
+		if c.curBytes < 0 {
+			c.curBytes = 0
+		}
+	}
+}
+
+func (c *pageLRU[V]) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.items = make(map[PageCacheKey]*list.Element, c.initMapCap)
+	c.evictList.Init()
+	c.curBytes = 0
+}
+
+func (c *pageLRU[V]) clearForPath(pdfPath string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var next *list.Element
+	for elem := c.evictList.Front(); elem != nil; elem = next {
+		next = elem.Next()
+		entry := elem.Value.(*pageLRUEntry[V])
+		if entry.key.PDFPath == pdfPath {
+			c.evictList.Remove(elem)
+			delete(c.items, entry.key)
+			c.curBytes -= entry.bytes
+			if c.curBytes < 0 {
+				c.curBytes = 0
+			}
+		}
+	}
+}
+
+func (c *pageLRU[V]) bytes() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.curBytes
+}
+
 // PageBitmapCache is a thread-safe LRU cache for rendered PDF page bitmaps
 // bounded by both entry count and estimated uncompressed pixel bytes.
 type PageBitmapCache struct {
-	mu        sync.Mutex
-	capacity  int
-	maxBytes  int64
-	curBytes  int64
-	items     map[PageCacheKey]*list.Element
-	evictList *list.List
-}
-
-type cacheEntry struct {
-	key   PageCacheKey
-	img   image.Image
-	bytes int64
+	pageLRU[image.Image]
 }
 
 func estimateImageBytes(img image.Image) int64 {
@@ -190,39 +309,19 @@ func NewPageBitmapCacheWithBudget(capacity int, maxBytes int64) *PageBitmapCache
 		maxBytes = defaultBitmapCacheMaxBytes
 	}
 	return &PageBitmapCache{
-		capacity:  capacity,
-		maxBytes:  maxBytes,
-		items:     make(map[PageCacheKey]*list.Element, capacity),
-		evictList: list.New(),
+		pageLRU: initPageLRU[image.Image](capacity, capacity, maxBytes, false),
 	}
 }
 
 // Get retrieves a cached page image if present.
 func (c *PageBitmapCache) Get(pdfPath string, pageNum int, scale float64) (image.Image, bool) {
-	key := MakePageCacheKey(pdfPath, pageNum, scale)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if elem, ok := c.items[key]; ok {
-		c.evictList.MoveToFront(elem)
-		return elem.Value.(*cacheEntry).img, true
-	}
-	return nil, false
+	return c.get(pdfPath, pageNum, scale)
 }
 
 // GetNearest returns any available cached image for the given PDF and page number,
 // useful for smooth continuous zooming before a new raster completes.
 func (c *PageBitmapCache) GetNearest(pdfPath string, pageNum int) (image.Image, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	for elem := c.evictList.Front(); elem != nil; elem = elem.Next() {
-		entry := elem.Value.(*cacheEntry)
-		if entry.key.PDFPath == pdfPath && entry.key.PageNum == pageNum {
-			return entry.img, true
-		}
-	}
-	return nil, false
+	return c.getNearest(pdfPath, pageNum)
 }
 
 // Put stores a rendered page image in the cache, evicting oldest entries to stay within capacity and byte budget.
@@ -230,94 +329,29 @@ func (c *PageBitmapCache) Put(pdfPath string, pageNum int, scale float64, img im
 	if img == nil {
 		return
 	}
-	key := MakePageCacheKey(pdfPath, pageNum, scale)
-	sz := estimateImageBytes(img)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if elem, ok := c.items[key]; ok {
-		c.evictList.MoveToFront(elem)
-		entry := elem.Value.(*cacheEntry)
-		c.curBytes -= entry.bytes
-		entry.img = img
-		entry.bytes = sz
-		c.curBytes += sz
-		c.evictLocked(elem)
-		return
-	}
-
-	elem := c.evictList.PushFront(&cacheEntry{key: key, img: img, bytes: sz})
-	c.items[key] = elem
-	c.curBytes += sz
-	c.evictLocked(elem)
-}
-
-func (c *PageBitmapCache) evictLocked(keep *list.Element) {
-	for c.evictList.Len() > 1 && (c.evictList.Len() > c.capacity || c.curBytes > c.maxBytes) {
-		oldest := c.evictList.Back()
-		if oldest == nil || oldest == keep {
-			break
-		}
-		entry := oldest.Value.(*cacheEntry)
-		c.evictList.Remove(oldest)
-		delete(c.items, entry.key)
-		c.curBytes -= entry.bytes
-		if c.curBytes < 0 {
-			c.curBytes = 0
-		}
-	}
+	c.put(pdfPath, pageNum, scale, img, estimateImageBytes(img))
 }
 
 // Clear invalidates all cached pages.
 func (c *PageBitmapCache) Clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.items = make(map[PageCacheKey]*list.Element, c.capacity)
-	c.evictList.Init()
-	c.curBytes = 0
+	c.clear()
 }
 
 // ClearForPath removes cached entries for a specific PDF.
 func (c *PageBitmapCache) ClearForPath(pdfPath string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	var next *list.Element
-	for elem := c.evictList.Front(); elem != nil; elem = next {
-		next = elem.Next()
-		entry := elem.Value.(*cacheEntry)
-		if entry.key.PDFPath == pdfPath {
-			c.evictList.Remove(elem)
-			delete(c.items, entry.key)
-			c.curBytes -= entry.bytes
-			if c.curBytes < 0 {
-				c.curBytes = 0
-			}
-		}
-	}
+	c.clearForPath(pdfPath)
 }
 
 // Bytes returns the estimated total uncompressed bytes currently cached.
 func (c *PageBitmapCache) Bytes() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.curBytes
+	return c.bytes()
 }
 
 // PageBytesCache is a thread-safe, byte-budgeted LRU cache storing compressed PNG page bytes.
 // Storing compressed PNGs cuts sidecar RAM 30x-100x versus raw RGBA bitmaps and eliminates
 // redundant PNG re-encoding when re-materializing preview assets.
 type PageBytesCache struct {
-	mu        sync.Mutex
-	maxBytes  int64
-	curBytes  int64
-	items     map[PageCacheKey]*list.Element
-	evictList *list.List
-}
-
-type byteCacheEntry struct {
-	key  PageCacheKey
-	data []byte
+	pageLRU[[]byte]
 }
 
 // NewPageBytesCache creates a compressed-byte LRU cache with the given byte budget.
@@ -326,23 +360,13 @@ func NewPageBytesCache(maxBytes int64) *PageBytesCache {
 		maxBytes = 32 << 20
 	}
 	return &PageBytesCache{
-		maxBytes:  maxBytes,
-		items:     make(map[PageCacheKey]*list.Element, 64),
-		evictList: list.New(),
+		pageLRU: initPageLRU[[]byte](0, 64, maxBytes, true),
 	}
 }
 
 // Get retrieves cached PNG bytes if present.
 func (c *PageBytesCache) Get(pdfPath string, pageNum int, scale float64) ([]byte, bool) {
-	key := MakePageCacheKey(pdfPath, pageNum, scale)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if elem, ok := c.items[key]; ok {
-		c.evictList.MoveToFront(elem)
-		return elem.Value.(*byteCacheEntry).data, true
-	}
-	return nil, false
+	return c.get(pdfPath, pageNum, scale)
 }
 
 // Put stores compressed PNG bytes, evicting LRU entries to enforce maxBytes.
@@ -350,81 +374,22 @@ func (c *PageBytesCache) Put(pdfPath string, pageNum int, scale float64, data []
 	if len(data) == 0 {
 		return
 	}
-	key := MakePageCacheKey(pdfPath, pageNum, scale)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	sz := int64(len(data))
-	if sz > c.maxBytes {
-		return
-	}
-
-	if elem, ok := c.items[key]; ok {
-		c.evictList.MoveToFront(elem)
-		entry := elem.Value.(*byteCacheEntry)
-		c.curBytes -= int64(len(entry.data))
-		entry.data = data
-		c.curBytes += sz
-		c.evictLocked(elem)
-		return
-	}
-
-	elem := c.evictList.PushFront(&byteCacheEntry{key: key, data: data})
-	c.items[key] = elem
-	c.curBytes += sz
-	c.evictLocked(elem)
-}
-
-func (c *PageBytesCache) evictLocked(keep *list.Element) {
-	for c.evictList.Len() > 1 && c.curBytes > c.maxBytes {
-		oldest := c.evictList.Back()
-		if oldest == nil || oldest == keep {
-			break
-		}
-		entry := oldest.Value.(*byteCacheEntry)
-		c.evictList.Remove(oldest)
-		delete(c.items, entry.key)
-		c.curBytes -= int64(len(entry.data))
-		if c.curBytes < 0 {
-			c.curBytes = 0
-		}
-	}
+	c.put(pdfPath, pageNum, scale, data, int64(len(data)))
 }
 
 // Clear removes all cached byte entries.
 func (c *PageBytesCache) Clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.items = make(map[PageCacheKey]*list.Element, 64)
-	c.evictList.Init()
-	c.curBytes = 0
+	c.clear()
 }
 
 // ClearForPath removes cached byte entries for a specific PDF path.
 func (c *PageBytesCache) ClearForPath(pdfPath string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	var next *list.Element
-	for elem := c.evictList.Front(); elem != nil; elem = next {
-		next = elem.Next()
-		entry := elem.Value.(*byteCacheEntry)
-		if entry.key.PDFPath == pdfPath {
-			c.evictList.Remove(elem)
-			delete(c.items, entry.key)
-			c.curBytes -= int64(len(entry.data))
-			if c.curBytes < 0 {
-				c.curBytes = 0
-			}
-		}
-	}
+	c.clearForPath(pdfPath)
 }
 
 // Bytes returns the total compressed bytes currently held in cache.
 func (c *PageBytesCache) Bytes() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.curBytes
+	return c.bytes()
 }
 
 // DefaultRenderer returns the platform-recommended PageRenderer.
