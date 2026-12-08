@@ -151,6 +151,24 @@
         "pdfsign.err_unsupported_image": "File gambar tidak didukung atau rusak.",
         "pdfsign.err_image_too_large": "Gambar terlalu besar (melebihi 64 megapiksel).",
         "pdfsign.err_encode_sig": "Gagal mengenkode gambar tanda tangan.",
-        "pdfsign.err_no_pdf_open": "Buka dokumen PDF terlebih dahulu untuk menempatkan tanda tangan, atau simpan ke Vault."
+        "pdfsign.err_no_pdf_open": "Buka dokumen PDF terlebih dahulu untuk menempatkan tanda tangan, atau simpan ke Vault.",
+        "pdf.btn_open_folder": "Buka Folder",
+        "pdf.history_tab": "Riwayat",
+        "pdf.history_title": "Riwayat Pekerjaan",
+        "pdf.history_empty_title": "Belum ada riwayat",
+        "pdf.history_empty_body": "Pekerjaan PDF dan tanda tangan yang selesai akan muncul di sini.",
+        "pdf.history_show": "Tampilkan",
+        "pdf.history_clear": "Hapus Semua",
+        "pdf.office_detect_btn": "Deteksi Otomatis LibreOffice",
+        "pdf.office_detecting": "Memindai...",
+        "pdf.detect_timed_out": "Deteksi otomatis LibreOffice habis waktu. Atur jalur khusus di Pengaturan Alat.",
+        "pdf.detect_none_found": "Instalasi LibreOffice tidak ditemukan. Pasang LibreOffice atau atur jalur khusus di Pengaturan Alat.",
+        "pdf.detect_save_warning": "Diterapkan untuk sesi ini, tetapi gagal menyimpan settings.json.",
+        "pdf.detect_modal_title": "Pilih Biner LibreOffice",
+        "pdf.detect_modal_subtitle": "Ditemukan beberapa instalasi. Pilih biner yang akan digunakan.",
+        "pdf.detect_select_label": "Instalasi Terdeteksi",
+        "pdf.detect_path_label": "Jalur Lengkap",
+        "pdf.detect_cancel": "Batal",
+        "pdf.detect_apply": "Gunakan Pilihan"
     }
 }

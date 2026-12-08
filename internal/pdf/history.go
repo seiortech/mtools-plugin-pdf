@@ -2,30 +2,20 @@ package pdf
 
 import (
 	"path/filepath"
-	"time"
 
 	"github.com/seiortech/mtools-sdk/job"
 )
 
-// HistoryItem records metadata of a completed PDF job.
-type HistoryItem struct {
-	ID          string    `json:"id"`
-	Operation   string    `json:"operation"`
-	Summary     string    `json:"summary"`
-	OutputFile  string    `json:"output_file"`
-	FileCount   int       `json:"file_count"`
-	CompletedAt time.Time `json:"completed_at"`
-}
+// HistoryItem aliases the canonical SDK job.HistoryEntry schema.
+type HistoryItem = job.HistoryEntry
 
-// GetID implements job.HistoryRecord.
-func (h HistoryItem) GetID() string {
-	return h.ID
-}
+// HistoryRepository abstracts history persistence for tests and LiveUI.
+type HistoryRepository = job.HistoryRepository[job.HistoryEntry]
 
 // HistoryStore persists job history to JSON.
-type HistoryStore = job.HistoryStore[HistoryItem]
+type HistoryStore = job.HistoryStore[job.HistoryEntry]
 
 // NewHistoryStore initializes history store from plugin data directory.
 func NewHistoryStore(dataDir string) *HistoryStore {
-	return job.NewHistoryStore[HistoryItem](filepath.Join(dataDir, "history.json"))
+	return job.NewHistoryStore[job.HistoryEntry](filepath.Join(dataDir, "history.json"))
 }

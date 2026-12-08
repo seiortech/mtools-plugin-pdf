@@ -109,7 +109,7 @@ func (r *FallbackRenderer) RenderPage(ctx context.Context, pdfPath string, pageN
 		scale = 1.0
 	}
 
-	if pdftoppmPath, err := exec.LookPath("pdftoppm"); err == nil {
+	if pdftoppmPath, err := FindPdftoppmPath(); err == nil {
 		var wPt, hPt float64
 		if w, h, dimErr := r.PageDimensions(ctx, pdfPath, pageNum); dimErr == nil {
 			wPt, hPt = w, h

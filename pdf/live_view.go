@@ -55,6 +55,8 @@ func (u *LiveUI) buildTreeLocked() pluginapi.UITree {
 	}
 	if u.studio.open {
 		rootChildren = append(rootChildren, u.buildStudioDialogLocked())
+	} else if u.detectModalOpen && len(u.detectCandidates) > 0 {
+		rootChildren = append(rootChildren, u.buildDetectBinaryDialogLocked())
 	}
 
 	root := liveNode("pdf.root", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
@@ -88,7 +90,24 @@ func (u *LiveUI) buildTopBarLocked(collapsed, stacked bool) pluginapi.UINode {
 	rightControls = append(rightControls, u.buildTopBarAddButtonLocked())
 
 	if collapsed {
-		if u.activeTab == "sign" {
+		if u.historyOpen {
+		histSections := []pluginapi.UINode{u.buildHistoryPanelLocked()}
+		return liveNode("pdf.right_panel", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+			FillHeight:  true,
+			Gap:         0,
+			Surface:     "paper",
+			BorderSides: [4]int{0, 0, 0, 2},
+		},
+			liveNode("pdf.rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
+				Surface: "paper",
+				Padding: 14,
+				Gap:     12,
+				Grow:    true,
+			}, histSections...),
+		)
+	}
+
+	if u.activeTab == "sign" {
 			if u.signExporting {
 				rightControls = append(rightControls, liveNode("pdf.sign.cancel_export_top", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:   u.t("pdf.btn_cancel", "Cancel"),
@@ -132,6 +151,16 @@ func (u *LiveUI) buildTopBarLocked(collapsed, stacked bool) pluginapi.UINode {
 			}
 		}
 	}
+
+	histVariant := "secondary"
+	if u.historyOpen {
+		histVariant = "primary"
+	}
+	rightControls = append(rightControls, liveNode("pdf.history_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+		Label:   fmt.Sprintf("%s (%d)", u.t("pdf.history_tab", "History"), len(u.historyItems)),
+		Variant: histVariant,
+		Height:  36,
+	}))
 
 	if !stacked {
 		toggleIcon := "collapse-right"
@@ -276,7 +305,24 @@ func (u *LiveUI) runActionMetaLocked() (label, icon string) {
 func (u *LiveUI) buildRightPanelLocked(collapsed bool) pluginapi.UINode {
 	if collapsed {
 		ic := "file-text"
-		if u.activeTab == "sign" {
+		if u.historyOpen {
+		histSections := []pluginapi.UINode{u.buildHistoryPanelLocked()}
+		return liveNode("pdf.right_panel", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+			FillHeight:  true,
+			Gap:         0,
+			Surface:     "paper",
+			BorderSides: [4]int{0, 0, 0, 2},
+		},
+			liveNode("pdf.rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
+				Surface: "paper",
+				Padding: 14,
+				Gap:     12,
+				Grow:    true,
+			}, histSections...),
+		)
+	}
+
+	if u.activeTab == "sign" {
 			ic = "signature"
 		}
 		return liveNode("pdf.rail_collapsed", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
@@ -326,6 +372,23 @@ func (u *LiveUI) buildRightPanelLocked(collapsed bool) pluginapi.UINode {
 		sections = append(sections, *banner)
 	}
 
+	if u.historyOpen {
+		histSections := []pluginapi.UINode{u.buildHistoryPanelLocked()}
+		return liveNode("pdf.right_panel", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+			FillHeight:  true,
+			Gap:         0,
+			Surface:     "paper",
+			BorderSides: [4]int{0, 0, 0, 2},
+		},
+			liveNode("pdf.rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
+				Surface: "paper",
+				Padding: 14,
+				Gap:     12,
+				Grow:    true,
+			}, histSections...),
+		)
+	}
+
 	if u.activeTab == "sign" {
 		if sb := u.buildSignExportBannerLocked(); sb != nil {
 			sections = append(sections, *sb)
@@ -357,6 +420,23 @@ func (u *LiveUI) buildRightPanelLocked(collapsed bool) pluginapi.UINode {
 }
 
 func (u *LiveUI) buildRailFooterLocked() pluginapi.UINode {
+	if u.historyOpen {
+		histSections := []pluginapi.UINode{u.buildHistoryPanelLocked()}
+		return liveNode("pdf.right_panel", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+			FillHeight:  true,
+			Gap:         0,
+			Surface:     "paper",
+			BorderSides: [4]int{0, 0, 0, 2},
+		},
+			liveNode("pdf.rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
+				Surface: "paper",
+				Padding: 14,
+				Gap:     12,
+				Grow:    true,
+			}, histSections...),
+		)
+	}
+
 	if u.activeTab == "sign" {
 		return u.buildSignFooterLocked()
 	}
@@ -483,7 +563,17 @@ func (u *LiveUI) buildStatusBannerLocked() *pluginapi.UINode {
 					ShellPath:   outPath,
 					Height:      36,
 				}))
-				if len(u.resultOutputs) == 1 {
+				if len(u.resultOutputs) > 1 {
+					if safeDir, ok := pluginapi.SafeShellPath(filepath.Dir(outPath)); ok {
+						actButtons = append(actButtons, liveNode("pdf.open_folder_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+							Label:       u.t("pdf.btn_open_folder", "Open Folder"),
+							Variant:     "secondary",
+							ShellAction: pluginapi.ShellActionOpenFolder,
+							ShellPath:   safeDir,
+							Height:      36,
+						}))
+					}
+				} else if len(u.resultOutputs) == 1 {
 					actButtons = append(actButtons, liveNode("pdf.open_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 						Label:       u.t("pdf.btn_open", "Open PDF"),
 						Variant:     "primary",
@@ -511,6 +601,76 @@ func (u *LiveUI) buildStatusBannerLocked() *pluginapi.UINode {
 		return &n
 	}
 	return nil
+}
+
+func (u *LiveUI) buildHistoryPanelLocked() pluginapi.UINode {
+	items := make([]pluginapi.UIHistoryItem, 0, len(u.historyItems))
+	for _, e := range u.historyItems {
+		revealPath := e.OutputFile
+		if revealPath == "" && len(e.Outputs) > 0 {
+			revealPath = e.Outputs[0]
+		}
+		if revealPath == "" {
+			revealPath = e.OutputDir
+		}
+		title := e.Title
+		if title == "" {
+			title = filepath.Base(revealPath)
+		}
+		if title == "" || title == "." {
+			title = e.Operation
+		}
+		items = append(items, pluginapi.UIHistoryItem{
+			ID:         e.ID,
+			Title:      title,
+			Subtitle:   e.Summary,
+			Timestamp:  e.CompletedAt.Local().Format("2006-01-02 15:04"),
+			RevealPath: revealPath,
+			CanDelete:  true,
+		})
+	}
+	return pluginapi.BuildHistorySection(pluginapi.UIHistorySectionProps{
+		IDPrefix:    "pdf.hist",
+		Title:       u.t("pdf.history_title", "Job History"),
+		EmptyTitle:  u.t("pdf.history_empty_title", "No history yet"),
+		EmptyBody:   u.t("pdf.history_empty_body", "Completed PDF jobs and signatures will appear here."),
+		ShowLabel:   u.t("pdf.history_show", "Show"),
+		ClearLabel:  u.t("pdf.history_clear", "Clear All"),
+		DeleteLabel: "×",
+		Items:       items,
+	})
+}
+
+func (u *LiveUI) buildDetectBinaryDialogLocked() pluginapi.UINode {
+	opts := make([]pluginapi.BinaryPickerOption, 0, len(u.detectCandidates))
+	for _, c := range u.detectCandidates {
+		src := c.Source.Label()
+		lbl := "LibreOffice — " + src
+		if c.Version != "" {
+			lbl = fmt.Sprintf("LibreOffice %s — %s", c.Version, src)
+		}
+		opts = append(opts, pluginapi.BinaryPickerOption{
+			Label:   lbl,
+			Path:    c.Path,
+			Source:  src,
+			Version: c.Version,
+		})
+	}
+	return pluginapi.BuildBinaryPickerDialog(pluginapi.BinaryPickerDialogProps{
+		DialogID:    "pdf.detect_dialog",
+		SelectID:    "pdf.detect_select",
+		CancelID:    "pdf.detect_cancel",
+		ApplyID:     "pdf.detect_apply",
+		Title:       u.t("pdf.detect_modal_title", "Select LibreOffice Binary"),
+		Subtitle:    u.t("pdf.detect_modal_subtitle", "Found multiple installations. Choose which binary to use."),
+		SelectLabel: u.t("pdf.detect_select_label", "Detected Installations"),
+		PathLabel:   u.t("pdf.detect_path_label", "Full Path"),
+		CancelLabel: u.t("pdf.detect_cancel", "Cancel"),
+		ApplyLabel:  u.t("pdf.detect_apply", "Use Selected"),
+		Open:        u.detectModalOpen,
+		SelectedIdx: u.detectSelectedIdx,
+		Options:     opts,
+	})
 }
 
 // statusBox builds a WCAG-safe Sage Garden status banner (Paper surface, default Ink text,

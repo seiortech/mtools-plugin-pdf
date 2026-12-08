@@ -151,6 +151,24 @@
         "pdfsign.err_unsupported_image": "Unsupported or corrupted image file.",
         "pdfsign.err_image_too_large": "Image is too large (exceeds 64 megapixels).",
         "pdfsign.err_encode_sig": "Failed to encode signature image.",
-        "pdfsign.err_no_pdf_open": "Open a PDF document first to place a signature, or save to Vault."
+        "pdfsign.err_no_pdf_open": "Open a PDF document first to place a signature, or save to Vault.",
+        "pdf.btn_open_folder": "Open Folder",
+        "pdf.history_tab": "History",
+        "pdf.history_title": "Job History",
+        "pdf.history_empty_title": "No history yet",
+        "pdf.history_empty_body": "Completed PDF jobs and signatures will appear here.",
+        "pdf.history_show": "Show",
+        "pdf.history_clear": "Clear All",
+        "pdf.office_detect_btn": "Auto-Detect LibreOffice",
+        "pdf.office_detecting": "Scanning...",
+        "pdf.detect_timed_out": "LibreOffice auto-detect timed out. Set a custom path in Tool Settings.",
+        "pdf.detect_none_found": "No LibreOffice installation found. Install LibreOffice or set a custom path in Tool Settings.",
+        "pdf.detect_save_warning": "Applied for this session, but saving settings.json failed.",
+        "pdf.detect_modal_title": "Select LibreOffice Binary",
+        "pdf.detect_modal_subtitle": "Found multiple installations. Choose which binary to use.",
+        "pdf.detect_select_label": "Detected Installations",
+        "pdf.detect_path_label": "Full Path",
+        "pdf.detect_cancel": "Cancel",
+        "pdf.detect_apply": "Use Selected"
     }
 }

@@ -65,6 +65,8 @@ func probeFileItem(ctx context.Context, renderer pdfeng.PageRenderer, path strin
 			for i := range item.PageSizes {
 				item.PageSizes[i] = pageSize{W: defaultPageW, H: defaultPageH}
 			}
+		} else if cntErr != nil {
+			pluginapi.LoggerFromContext(ctx).Debug("pdf page probe failed", "component", "preview", "error", pluginapi.RedactString(cntErr.Error()))
 		}
 	}
 	if copyImageAsset {

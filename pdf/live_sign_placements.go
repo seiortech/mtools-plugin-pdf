@@ -449,14 +449,22 @@ func (u *LiveUI) startSignExportLocked(outPath string, session *pluginapi.UISess
 			u.signExportProgressMsg = ""
 			u.signExportDone = true
 			if u.history != nil {
-				_ = u.history.Add(pdfeng.HistoryItem{
+				if hErr := u.history.Add(pdfeng.HistoryItem{
 					ID:          fmt.Sprintf("sign_%d", time.Now().UnixNano()),
 					Operation:   "sign",
+					Title:       filepath.Base(outPath),
 					Summary:     fmt.Sprintf("Signed %s (%d signatures)", filepath.Base(outPath), len(placementsCopy)),
 					OutputFile:  outPath,
+					OutputDir:   filepath.Dir(outPath),
+					Outputs:     []string{outPath},
 					FileCount:   1,
-					CompletedAt: time.Now(),
-				})
+					Status:      "done",
+					CompletedAt: time.Now().UTC(),
+				}); hErr != nil {
+					log.Warn("failed to record sign history", "err", pluginapi.RedactString(hErr.Error()))
+				} else {
+					u.historyItems = u.history.All()
+				}
 			}
 		}
 		u.mu.Unlock()

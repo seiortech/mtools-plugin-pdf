@@ -169,6 +169,7 @@ func (u *LiveUI) requestPageRenderLocked(pdfPath string, pdfPage int, scale floa
 			} else {
 				u.previewRenderErr[key] = pluginapi.RedactString(err.Error())
 			}
+			u.loggerLocked(session).Warn("page render failed", "page", pdfPage, "err", pluginapi.RedactString(err.Error()))
 			u.mu.Unlock()
 			_ = u.renderAndSend(session)
 			return

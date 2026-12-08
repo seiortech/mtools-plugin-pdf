@@ -9,6 +9,7 @@ import (
 	"image"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -137,10 +138,10 @@ func (r *DarwinCoreGraphicsRenderer) Close() error {
 func openCGDoc(pdfPath string) (doc uintptr, cleanup func(), err error) {
 	info, statErr := os.Stat(pdfPath)
 	if statErr != nil {
-		return 0, nil, fmt.Errorf("stat pdf %s: %w", pdfPath, statErr)
+		return 0, nil, fmt.Errorf("stat pdf %s: %w", filepath.Base(pdfPath), statErr)
 	}
 	if info.IsDir() || info.Size() <= 0 {
-		return 0, nil, fmt.Errorf("empty or invalid pdf %s", pdfPath)
+		return 0, nil, fmt.Errorf("empty or invalid pdf %s", filepath.Base(pdfPath))
 	}
 
 	if cgDataProviderCreateWithFilename != nil {
@@ -161,14 +162,14 @@ func openCGDoc(pdfPath string) (doc uintptr, cleanup func(), err error) {
 	}
 
 	if info.Size() > maxCGMemoryFallbackBytes {
-		return 0, nil, fmt.Errorf("failed to open pdf document %s via CoreGraphics file provider", pdfPath)
+		return 0, nil, fmt.Errorf("failed to open pdf document %s via CoreGraphics file provider", filepath.Base(pdfPath))
 	}
 	data, readErr := os.ReadFile(pdfPath)
 	if readErr != nil {
-		return 0, nil, fmt.Errorf("read pdf %s: %w", pdfPath, readErr)
+		return 0, nil, fmt.Errorf("read pdf %s: %w", filepath.Base(pdfPath), readErr)
 	}
 	if len(data) == 0 {
-		return 0, nil, fmt.Errorf("empty pdf %s", pdfPath)
+		return 0, nil, fmt.Errorf("empty pdf %s", filepath.Base(pdfPath))
 	}
 
 	provider := cgDataProviderCreateWithData(nil, unsafe.Pointer(&data[0]), uintptr(len(data)), nil)

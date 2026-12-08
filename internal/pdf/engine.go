@@ -17,6 +17,7 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+	"github.com/seiortech/mtools-sdk/bindiscover"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
@@ -360,7 +361,81 @@ func FindSofficePath(customPath string) (string, error) {
 		return p, nil
 	}
 
+	// Fallback to bindiscover to bypass restricted sidecar PATH/HOME.
+	if cands := DiscoverSoffice(context.Background(), customPath, "", "", false); len(cands) > 0 {
+		return cands[0].Path, nil
+	}
+
 	return "", ErrMissingSoffice
+}
+
+// DiscoverSoffice discovers LibreOffice (soffice/libreoffice) installations across package managers and OS locations.
+func DiscoverSoffice(ctx context.Context, customPath, sharedToolsDir, dataDir string, probeVersion bool) []bindiscover.Candidate {
+	return DiscoverSofficeWith(ctx, nil, customPath, sharedToolsDir, dataDir, probeVersion)
+}
+
+// DiscoverSofficeWith runs LibreOffice discovery using the supplied Discoverer.
+func DiscoverSofficeWith(ctx context.Context, d bindiscover.Discoverer, customPath, sharedToolsDir, dataDir string, probeVersion bool) []bindiscover.Candidate {
+	if d == nil {
+		d = bindiscover.Default()
+	}
+	var extraDirs []string
+	switch runtime.GOOS {
+	case "darwin":
+		extraDirs = append(extraDirs, "/Applications/LibreOffice.app/Contents/MacOS")
+		if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+			extraDirs = append(extraDirs, filepath.Join(home, "Applications/LibreOffice.app/Contents/MacOS"))
+		}
+	case "windows":
+		for _, env := range []string{"PROGRAMFILES", "PROGRAMFILES(X86)"} {
+			if base := strings.TrimSpace(os.Getenv(env)); base != "" {
+				extraDirs = append(extraDirs, filepath.Join(base, "LibreOffice", "program"))
+			}
+		}
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			extraDirs = append(extraDirs, filepath.Join(local, "Programs", "LibreOffice", "program"))
+		}
+		extraDirs = append(extraDirs, `C:\Program Files\LibreOffice\program`, `C:\Program Files (x86)\LibreOffice\program`)
+	}
+	return d.Discover(ctx, bindiscover.Spec{
+		Names:          []string{"soffice", "libreoffice"},
+		ConfiguredPath: ExpandHome(strings.TrimSpace(customPath)),
+		SharedToolsDir: strings.TrimSpace(sharedToolsDir),
+		PluginDataDir:  strings.TrimSpace(dataDir),
+		ExtraDirs:      extraDirs,
+		VersionArgs:    []string{"--version"},
+		ProbeVersion:   probeVersion,
+	})
+}
+
+// DiscoverPdftoppm discovers pdftoppm installations across PATH and package managers.
+func DiscoverPdftoppm(ctx context.Context, sharedToolsDir, dataDir string, probeVersion bool) []bindiscover.Candidate {
+	return DiscoverPdftoppmWith(ctx, nil, sharedToolsDir, dataDir, probeVersion)
+}
+
+// DiscoverPdftoppmWith runs pdftoppm discovery using the supplied Discoverer.
+func DiscoverPdftoppmWith(ctx context.Context, d bindiscover.Discoverer, sharedToolsDir, dataDir string, probeVersion bool) []bindiscover.Candidate {
+	if d == nil {
+		d = bindiscover.Default()
+	}
+	return d.Discover(ctx, bindiscover.Spec{
+		Names:          []string{"pdftoppm"},
+		SharedToolsDir: strings.TrimSpace(sharedToolsDir),
+		PluginDataDir:  strings.TrimSpace(dataDir),
+		VersionArgs:    []string{"-v"},
+		ProbeVersion:   probeVersion,
+	})
+}
+
+// FindPdftoppmPath locates pdftoppm via lookPath or bindiscover fallback.
+func FindPdftoppmPath() (string, error) {
+	if p, err := lookPath("pdftoppm"); err == nil {
+		return p, nil
+	}
+	if cands := DiscoverPdftoppm(context.Background(), "", "", false); len(cands) > 0 {
+		return cands[0].Path, nil
+	}
+	return "", errors.New("pdftoppm executable not found")
 }
 
 // ConvertOfficeToPDF converts a document (.docx, .xlsx, .pptx, etc.) to PDF

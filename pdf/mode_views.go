@@ -3,6 +3,7 @@ package pdf
 import (
 	"fmt"
 
+	pdfeng "github.com/seiortech/mtools-plugin-pdf/internal/pdf"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
@@ -116,11 +117,40 @@ func (u *LiveUI) buildModeControlsLocked() []pluginapi.UINode {
 
 	case "office":
 		officeStatus := u.officeStatus
+		engineReady := officeStatus.HasAny()
+		switch u.officeEngine {
+		case pdfeng.OfficeEngineLibreOffice:
+			engineReady = officeStatus.LibreOfficePath != ""
+		case pdfeng.OfficeEngineMSOffice:
+			engineReady = len(officeStatus.MSOfficeApps) > 0
+		case pdfeng.OfficeEngineAppleIWork:
+			engineReady = len(officeStatus.IWorkApps) > 0
+		}
+		detectLabel := u.t("pdf.office_detect_btn", "Auto-Detect LibreOffice")
+		if u.detectingOffice {
+			detectLabel = u.t("pdf.office_detecting", "Scanning...")
+		}
+		officeActions := []pluginapi.UINode{
+			liveNode("pdf.office.detect_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    detectLabel,
+				Variant:  "secondary",
+				Height:   32,
+				Disabled: u.detectingOffice,
+			}),
+			liveNode("pdf.office.settings_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:      u.t("pdf.btn_open_settings", "Open Settings"),
+				Variant:    "secondary",
+				HostAction: "open_app_settings",
+				Height:     32,
+			}),
+		}
 		statusBoxNode := statusBox("pdf.office.status", "danger", u.t("pdf.status_missing", "MISSING"),
-			u.t("pdf.office_engine_missing", "No Office conversion engine found. Install LibreOffice, Microsoft Office (Windows), or Apple Pages/Numbers/Keynote (macOS)."))
-		if officeStatus.HasAny() {
+			u.t("pdf.office_engine_missing", "No Office conversion engine found. Install LibreOffice, Microsoft Office (Windows), or Apple Pages/Numbers/Keynote (macOS)."),
+			officeActions...)
+		if engineReady {
 			statusBoxNode = statusBox("pdf.office.status", "success", u.t("pdf.status_ready", "READY"),
-				fmt.Sprintf(u.t("pdf.office_engine_detected", "Detected: %s"), officeStatus.Summary()))
+				fmt.Sprintf(u.t("pdf.office_engine_detected", "Detected: %s"), officeStatus.Summary()),
+				officeActions...)
 		}
 		nodes := []pluginapi.UINode{
 			statusBoxNode,

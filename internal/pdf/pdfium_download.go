@@ -117,11 +117,13 @@ func DownloadPDFiumWASMWithClient(ctx context.Context, client *http.Client, rawU
 		return fmt.Errorf("download pdfium.wasm: HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength > maxPDFiumWASMBytes {
+		log.Error("pdfium content-length exceeds limit", "bytes", resp.ContentLength)
 		return fmt.Errorf("pdfium.wasm exceeds %d MiB limit", maxPDFiumWASMBytes>>20)
 	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), ".pdfium-*.wasm.tmp")
 	if err != nil {
+		log.Error("pdfium temp file creation failed", "err", pluginapi.RedactString(err.Error()))
 		return fmt.Errorf("create temp file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
@@ -189,6 +191,7 @@ func DownloadPDFiumWASMWithClient(ctx context.Context, client *http.Client, rawU
 	}
 
 	if headerRead < len(wasmMagicHeader) || !bytes.Equal(header[:], wasmMagicHeader) {
+		log.Error("pdfium download failed magic header check")
 		return ErrPDFiumDownloadInvalid
 	}
 
@@ -199,6 +202,7 @@ func DownloadPDFiumWASMWithClient(ctx context.Context, client *http.Client, rawU
 	}
 
 	if err := replaceFileAtomic(tmpPath, targetPath); err != nil {
+		log.Error("pdfium atomic install failed", "err", pluginapi.RedactString(err.Error()))
 		return fmt.Errorf("install pdfium.wasm: %w", err)
 	}
 	cleanupTmp = false

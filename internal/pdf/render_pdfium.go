@@ -12,7 +12,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -129,14 +128,14 @@ func (r *PDFiumRenderer) CheckEngine() error {
 	r.mu.Unlock()
 
 	if wasmPath == "" {
-		if _, err := exec.LookPath("pdftoppm"); err == nil {
+		if _, err := FindPdftoppmPath(); err == nil {
 			return nil
 		}
 		return ErrPDFiumMissing
 	}
 	info, err := os.Stat(wasmPath)
 	if err != nil {
-		if _, lookErr := exec.LookPath("pdftoppm"); lookErr == nil {
+		if _, lookErr := FindPdftoppmPath(); lookErr == nil {
 			return nil
 		}
 		if os.IsNotExist(err) {
@@ -145,6 +144,9 @@ func (r *PDFiumRenderer) CheckEngine() error {
 		return fmt.Errorf("%w: %v", ErrPDFiumInvalid, err)
 	}
 	if info.IsDir() || info.Size() < 8 {
+		if _, lookErr := FindPdftoppmPath(); lookErr == nil {
+			return nil
+		}
 		return ErrPDFiumInvalid
 	}
 	return nil
@@ -433,14 +435,16 @@ func (r *PDFiumRenderer) RenderPage(ctx context.Context, pdfPath string, pageNum
 
 	pool, poolErr := r.ensurePool(ctx)
 	if poolErr != nil {
-		if _, lookErr := exec.LookPath("pdftoppm"); lookErr == nil {
+		if _, lookErr := FindPdftoppmPath(); lookErr == nil {
 			return r.fallback.RenderPage(ctx, pdfPath, pageNum, scale)
 		}
+		pluginapi.LoggerFromContext(ctx).With("component", "renderer").Warn("pdfium pool unavailable", "file", filepath.Base(pdfPath), "err", pluginapi.RedactString(poolErr.Error()))
 		return nil, poolErr
 	}
 
 	instance, err := r.getInstance(ctx, pool)
 	if err != nil {
+		pluginapi.LoggerFromContext(ctx).With("component", "renderer").Warn("pdfium acquire instance failed", "err", pluginapi.RedactString(err.Error()))
 		return nil, fmt.Errorf("acquire pdfium instance: %w", err)
 	}
 	defer instance.Close()
@@ -451,6 +455,7 @@ func (r *PDFiumRenderer) RenderPage(ctx context.Context, pdfPath string, pageNum
 
 	f, doc, err := openPDFiumStream(instance, pdfPath)
 	if err != nil {
+		pluginapi.LoggerFromContext(ctx).With("component", "renderer").Warn("pdfium open document failed", "file", filepath.Base(pdfPath), "err", pluginapi.RedactString(err.Error()))
 		return nil, err
 	}
 	defer f.Close()

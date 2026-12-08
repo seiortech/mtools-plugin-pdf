@@ -5,6 +5,8 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -14,8 +16,11 @@ import (
 	"time"
 
 	pdfeng "github.com/seiortech/mtools-plugin-pdf/internal/pdf"
+	"github.com/seiortech/mtools-sdk/bindiscover"
 	"github.com/seiortech/mtools-sdk/i18n"
+	"github.com/seiortech/mtools-sdk/job"
 	"github.com/seiortech/mtools-sdk/pluginapi"
+	"github.com/seiortech/mtools-sdk/settings"
 )
 
 //go:embed locales/*.json
@@ -88,12 +93,22 @@ type LiveUI struct {
 	lastSettings      map[string]string
 	lastSession       *pluginapi.UISession
 	pdfiumCustomPath  string
-	history           *pdfeng.HistoryStore
+	history           pdfeng.HistoryRepository
+	historyOpen       bool
+	historyItems      []job.HistoryEntry
 	renderer          pdfeng.PageRenderer
 	previewEngineErr  error
 	pdfiumDownloading bool
 	pdfiumDownloadMsg string
 	pdfiumDownloadErr string
+
+	detectingOffice   bool
+	detectModalOpen   bool
+	detectCandidates  []bindiscover.Candidate
+	detectSelectedIdx int
+	discoverer        bindiscover.Discoverer
+	detectTimeout     time.Duration
+	detectCancel      context.CancelFunc
 
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
@@ -289,6 +304,9 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 		if u.sessionCtx != nil {
 			u.sessionCtx = pluginapi.WithLogger(u.sessionCtx, session.Logger())
 		}
+		if u.vault != nil {
+			u.vault.SetLogger(session.Logger())
+		}
 	}
 	if params.Lang != "" {
 		u.lang = i18n.NormalizeLang(params.Lang)
@@ -300,13 +318,20 @@ func (u *LiveUI) Open(ctx context.Context, params pluginapi.UIOpenParams, sessio
 		u.viewportH = float64(params.Viewport.Height)
 	}
 	if u.dataDir == "" {
-		if dd := params.Settings["plugin_data_dir"]; dd != "" {
-			u.dataDir = dd
-			u.history = pdfeng.NewHistoryStore(dd)
-		} else if dd := os.Getenv("MTOOLS_PLUGIN_DATA"); dd != "" {
-			u.dataDir = dd
-			u.history = pdfeng.NewHistoryStore(dd)
+		if dd := strings.TrimSpace(params.Settings[pluginapi.SettingPluginDataDir]); dd != "" {
+			u.dataDir = filepath.Clean(dd)
+			if u.history == nil {
+				u.history = pdfeng.NewHistoryStore(u.dataDir)
+			}
+		} else if dd := strings.TrimSpace(os.Getenv("MTOOLS_PLUGIN_DATA")); dd != "" {
+			u.dataDir = filepath.Clean(dd)
+			if u.history == nil {
+				u.history = pdfeng.NewHistoryStore(u.dataDir)
+			}
 		}
+	}
+	if u.history != nil {
+		u.historyItems = u.history.All()
 	}
 	u.appSettingsFile = params.Settings["app_settings_file"]
 	u.sharedPDFiumDir = params.Settings["shared_pdfium_dir"]
@@ -400,9 +425,16 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 		merged[k] = v
 	}
 	if u.dataDir != "" {
-		if raw, err := os.ReadFile(filepath.Join(u.dataDir, "settings.json")); err == nil {
+		settingsPath := filepath.Join(u.dataDir, "settings.json")
+		if raw, err := os.ReadFile(settingsPath); err != nil {
+			if !os.IsNotExist(err) {
+				u.loggerLocked(session).Debug("failed to read settings.json", "err", pluginapi.RedactString(err.Error()))
+			}
+		} else {
 			var parsed map[string]any
-			if json.Unmarshal(raw, &parsed) == nil {
+			if uerr := json.Unmarshal(raw, &parsed); uerr != nil {
+				u.loggerLocked(session).Warn("failed to parse settings.json", "err", pluginapi.RedactString(uerr.Error()))
+			} else {
 				for k, v := range parsed {
 					if s, ok := v.(string); ok {
 						if k == "output_dir" && shouldKeepExpandedDir(merged[k], s) {
@@ -413,6 +445,23 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 				}
 			}
 		}
+	}
+	if u.appSettingsFile != "" {
+		if raw, err := os.ReadFile(u.appSettingsFile); err != nil {
+			if !os.IsNotExist(err) {
+				u.loggerLocked(session).Debug("failed to read app_settings_file", "err", pluginapi.RedactString(err.Error()))
+			}
+		} else {
+			var appParsed map[string]any
+			if uerr := json.Unmarshal(raw, &appParsed); uerr != nil {
+				u.loggerLocked(session).Warn("failed to parse app_settings_file", "err", pluginapi.RedactString(uerr.Error()))
+			} else if lvl, ok := appParsed[pluginapi.SettingLogLevel].(string); ok && strings.TrimSpace(lvl) != "" {
+				merged[pluginapi.SettingLogLevel] = strings.TrimSpace(lvl)
+			}
+		}
+	}
+	if lvl := strings.TrimSpace(merged[pluginapi.SettingLogLevel]); lvl != "" && session != nil {
+		session.SetLogLevel(lvl)
 	}
 	u.lastSettings = merged
 	u.applySettingsLocked(merged, session)
@@ -426,6 +475,7 @@ func (u *LiveUI) reloadSettingsFromDiskLocked(session *pluginapi.UISession) {
 	u.loggerLocked(session).Info("settings reloaded",
 		"office_engine", string(u.officeEngine),
 		"detected_office", u.officeStatus.Summary(),
+		"log_level", merged[pluginapi.SettingLogLevel],
 	)
 }
 
@@ -467,9 +517,9 @@ func (u *LiveUI) configureRendererLocked(settings map[string]string) {
 	if legacyAppWasm != "" {
 		spec.LegacyPaths = append(spec.LegacyPaths, legacyAppWasm)
 	}
-	explicit := u.pdfiumCustomPath
+	explicit := pdfeng.ExpandHome(u.pdfiumCustomPath)
 	if settings != nil && strings.TrimSpace(settings["pdfium_wasm_path"]) != "" {
-		explicit = strings.TrimSpace(settings["pdfium_wasm_path"])
+		explicit = pdfeng.ExpandHome(strings.TrimSpace(settings["pdfium_wasm_path"]))
 	}
 	wasmPath, _ := st.Resolve(explicit, spec)
 	cacheDir := st.SharedCacheDir("pdfium", u.dataDir)
@@ -497,6 +547,10 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	if u.signExportCancel != nil {
 		u.signExportCancel()
 		u.signExportCancel = nil
+	}
+	if u.detectCancel != nil {
+		u.detectCancel()
+		u.detectCancel = nil
 	}
 	if u.renderCancel != nil {
 		u.renderCancel()
@@ -553,4 +607,160 @@ func viewportBreakpointBand(w float64) int {
 		return 1
 	}
 	return 2
+}
+
+// SetHistoryRepository overrides the history repository (intended for tests).
+func (u *LiveUI) SetHistoryRepository(repo pdfeng.HistoryRepository) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.history = repo
+	if repo != nil {
+		u.historyItems = repo.All()
+	} else {
+		u.historyItems = nil
+	}
+}
+
+// SetDiscoverer overrides LibreOffice binary discovery (intended for tests).
+func (u *LiveUI) SetDiscoverer(d bindiscover.Discoverer) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.discoverer = d
+}
+
+// SetDetectTimeout overrides the LibreOffice detection timeout (intended for tests).
+func (u *LiveUI) SetDetectTimeout(d time.Duration) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.detectTimeout = d
+}
+
+func (u *LiveUI) startSofficeDetectLocked(session *pluginapi.UISession) {
+	if u.detectingOffice {
+		return
+	}
+	if u.detectCancel != nil {
+		u.detectCancel()
+	}
+	timeout := u.detectTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	baseCtx := u.sessionCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	dctx, cancel := context.WithTimeout(baseCtx, timeout)
+	u.detectCancel = cancel
+	u.detectingOffice = true
+	u.inlineError = ""
+
+	customPath := u.sofficePath
+	sharedDir := ""
+	if u.lastSettings != nil {
+		sharedDir = u.lastSettings[pluginapi.SettingSharedToolsDir]
+	}
+	if session != nil && session.SharedToolsDir() != "" {
+		sharedDir = session.SharedToolsDir()
+	}
+	dataDir := u.dataDir
+	disc := u.discoverer
+	log := u.loggerLocked(session)
+
+	u.workerWG.Add(1)
+	go func() {
+		defer u.workerWG.Done()
+		defer cancel()
+
+		cands := pdfeng.DiscoverSofficeWith(dctx, disc, customPath, sharedDir, dataDir, true)
+
+		u.mu.Lock()
+		if u.sessionCtx != nil && u.sessionCtx.Err() != nil {
+			u.mu.Unlock()
+			return
+		}
+		u.detectingOffice = false
+		switch len(cands) {
+		case 0:
+			if errors.Is(dctx.Err(), context.DeadlineExceeded) {
+				u.inlineError = u.t("pdf.detect_timed_out", "LibreOffice auto-detect timed out. Set a custom path in Tool Settings.")
+			} else {
+				u.inlineError = u.t("pdf.detect_none_found", "No LibreOffice installation found. Install LibreOffice or set a custom path in Tool Settings.")
+			}
+			u.detectModalOpen = false
+			u.detectCandidates = nil
+			u.detectSelectedIdx = 0
+		case 1:
+			u.applyDetectedSofficeLocked(session, cands[0])
+		default:
+			u.detectCandidates = cands
+			u.detectSelectedIdx = 0
+			u.detectModalOpen = true
+		}
+		u.mu.Unlock()
+		log.Info("soffice auto-detect complete", "candidates", len(cands))
+		_ = u.renderAndSend(session)
+	}()
+}
+
+func (u *LiveUI) applyDetectedSofficeLocked(session *pluginapi.UISession, cand bindiscover.Candidate) {
+	chosen := filepath.Clean(strings.TrimSpace(cand.Path))
+	if chosen == "" {
+		return
+	}
+	u.sofficePath = chosen
+	if u.lastSettings == nil {
+		u.lastSettings = make(map[string]string)
+	}
+	u.lastSettings["soffice_path"] = chosen
+
+	if u.dataDir != "" {
+		settingsPath := filepath.Join(u.dataDir, "settings.json")
+		if err := os.MkdirAll(u.dataDir, 0o700); err == nil {
+			if store, err := settings.NewJSONSettingsStore(settingsPath, nil); err == nil {
+				store.Set("soffice_path", chosen)
+				if sErr := store.Save(); sErr != nil {
+					u.loggerLocked(session).Warn("failed to save soffice_path to settings.json", "err", pluginapi.RedactString(sErr.Error()))
+					u.inlineError = u.t("pdf.detect_save_warning", "Applied for this session, but saving settings.json failed.")
+				}
+			}
+		}
+	}
+	u.scheduleOfficeDetectLocked(session)
+}
+
+func resolveHistoryEntryID(entries []job.HistoryEntry, targetSafeID string) string {
+	used := make(map[string]int, len(entries))
+	for i, e := range entries {
+		if i >= 50 {
+			break
+		}
+		var b strings.Builder
+		for _, r := range strings.ToLower(strings.TrimSpace(e.ID)) {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+				b.WriteRune(r)
+			} else {
+				b.WriteByte('_')
+			}
+			if b.Len() >= 32 {
+				break
+			}
+		}
+		base := b.String()
+		if base == "" {
+			base = fmt.Sprintf("item_%d", i+1)
+		}
+		used[base]++
+		safeID := base
+		if used[base] > 1 {
+			safeID = fmt.Sprintf("%s_%d", base, used[base])
+			if len(safeID) > 32 {
+				safeID = safeID[:32]
+			}
+		}
+		if safeID == targetSafeID {
+			return e.ID
+		}
+	}
+	return ""
 }

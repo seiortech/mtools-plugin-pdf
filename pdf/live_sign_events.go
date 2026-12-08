@@ -246,7 +246,9 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 			tok := strings.TrimPrefix(ev.Node, "pdf.sign.vault_del_")
 			id := u.resolveVaultTokenLocked(tok)
 			if u.vault != nil {
-				_ = u.vault.Delete(id)
+				if err := u.vault.Delete(id); err != nil {
+					u.loggerLocked(session).Warn("failed to delete signature from vault", "err", pluginapi.RedactString(err.Error()))
+				}
 				u.syncVaultAssetsLocked(session)
 				return true
 			}

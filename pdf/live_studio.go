@@ -202,6 +202,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		cfgFile, err := os.Open(photoPath)
 		if err != nil {
 			u.mu.Lock()
+			u.loggerLocked(session).Warn("studio photo open failed", "file", filepath.Base(photoPath), "err", pluginapi.RedactString(err.Error()))
 			if u.studio.photoGen == gen && (sCtx == nil || sCtx.Err() == nil) {
 				u.signErrMsg = u.t("pdfsign.err_open_image", "Could not open the selected image file.")
 			}
@@ -213,6 +214,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		_ = cfgFile.Close()
 		if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 			u.mu.Lock()
+			u.loggerLocked(session).Warn("studio photo decode config failed", "file", filepath.Base(photoPath))
 			if u.studio.photoGen == gen && (sCtx == nil || sCtx.Err() == nil) {
 				u.signErrMsg = u.t("pdfsign.err_unsupported_image", "Unsupported or corrupted image file.")
 			}
@@ -222,6 +224,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		}
 		if int64(cfg.Width)*int64(cfg.Height) > maxStudioDecodePixels {
 			u.mu.Lock()
+			u.loggerLocked(session).Warn("studio photo exceeds max pixels", "file", filepath.Base(photoPath))
 			if u.studio.photoGen == gen && (sCtx == nil || sCtx.Err() == nil) {
 				u.signErrMsg = u.t("pdfsign.err_image_too_large", "Image is too large (exceeds 64 megapixels).")
 			}
@@ -243,6 +246,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		_ = f.Close()
 		if decErr != nil || img == nil {
 			u.mu.Lock()
+			u.loggerLocked(session).Warn("studio photo decode failed", "file", filepath.Base(photoPath))
 			if u.studio.photoGen == gen && (sCtx == nil || sCtx.Err() == nil) {
 				u.signErrMsg = u.t("pdfsign.err_unsupported_image", "Unsupported or corrupted image file.")
 			}

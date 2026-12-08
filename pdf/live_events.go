@@ -112,6 +112,7 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 				}
 				u.pdfiumDownloading = false
 				if dlErr != nil {
+					u.loggerLocked(session).Error("pdfium download failed", "err", pluginapi.RedactString(dlErr.Error()))
 					u.pdfiumDownloadErr = pluginapi.RedactString(dlErr.Error())
 					u.pdfiumDownloadMsg = ""
 				} else {
@@ -416,6 +417,63 @@ func (u *LiveUI) Event(ctx context.Context, ev pluginapi.UIEvent, session *plugi
 		} else {
 			shouldRender = false
 		}
+	case "pdf.history_toggle":
+		if ev.Kind == pluginapi.UIEventClick {
+			u.historyOpen = !u.historyOpen
+			if u.historyOpen {
+				u.railCollapsed = false
+				if u.history != nil {
+					u.historyItems = u.history.All()
+				}
+			}
+		} else {
+			shouldRender = false
+		}
+	case "pdf.hist_clear":
+		if ev.Kind == pluginapi.UIEventClick && u.history != nil {
+			if err := u.history.ClearAll(); err != nil {
+				u.loggerLocked(session).Warn("failed to clear history", "err", pluginapi.RedactString(err.Error()))
+			}
+			u.historyItems = u.history.All()
+		} else {
+			shouldRender = false
+		}
+	case "pdf.office.detect_btn":
+		if ev.Kind == pluginapi.UIEventClick {
+			u.startSofficeDetectLocked(session)
+		} else {
+			shouldRender = false
+		}
+	case "pdf.detect_select":
+		if ev.Kind == pluginapi.UIEventSelect {
+			if idx, err := strconv.Atoi(strings.TrimSpace(ev.Value)); err == nil && idx >= 0 && idx < len(u.detectCandidates) {
+				u.detectSelectedIdx = idx
+			}
+		} else {
+			shouldRender = false
+		}
+	case "pdf.detect_apply":
+		if ev.Kind == pluginapi.UIEventClick && u.detectModalOpen && len(u.detectCandidates) > 0 {
+			idx := u.detectSelectedIdx
+			if idx < 0 || idx >= len(u.detectCandidates) {
+				idx = 0
+			}
+			chosen := u.detectCandidates[idx]
+			u.detectModalOpen = false
+			u.detectCandidates = nil
+			u.detectSelectedIdx = 0
+			u.applyDetectedSofficeLocked(session, chosen)
+		} else {
+			shouldRender = false
+		}
+	case "pdf.detect_cancel", "pdf.detect_dialog":
+		if ev.Node == "pdf.detect_cancel" || ev.Kind == pluginapi.UIEventClose {
+			u.detectModalOpen = false
+			u.detectCandidates = nil
+			u.detectSelectedIdx = 0
+		} else {
+			shouldRender = false
+		}
 	default:
 		if u.handleSignOrStudioEventLocked(ctx, ev, session) {
 			shouldRender = true
@@ -456,6 +514,12 @@ func (u *LiveUI) renderAndSend(session *pluginapi.UISession) error {
 }
 
 func (u *LiveUI) handleShortcutLocked(val string, session *pluginapi.UISession) bool {
+	if strings.EqualFold(val, "Escape") && u.detectModalOpen {
+		u.detectModalOpen = false
+		u.detectCandidates = nil
+		u.detectSelectedIdx = 0
+		return true
+	}
 	if u.studio.open {
 		if strings.EqualFold(val, "Escape") {
 			u.closeStudioLocked(session)
@@ -489,6 +553,19 @@ func (u *LiveUI) handleShortcutLocked(val string, session *pluginapi.UISession) 
 
 func (u *LiveUI) handleDynamicEventLocked(ev pluginapi.UIEvent, session *pluginapi.UISession) bool {
 	if ev.Kind != pluginapi.UIEventClick {
+		return false
+	}
+	if strings.HasPrefix(ev.Node, "pdf.hist_del_") {
+		safeID := strings.TrimPrefix(ev.Node, "pdf.hist_del_")
+		if u.history != nil {
+			if entryID := resolveHistoryEntryID(u.historyItems, safeID); entryID != "" {
+				if err := u.history.Delete(entryID); err != nil {
+					u.loggerLocked(session).Warn("failed to delete history item", "err", pluginapi.RedactString(err.Error()))
+				}
+				u.historyItems = u.history.All()
+				return true
+			}
+		}
 		return false
 	}
 	if strings.HasPrefix(ev.Node, "rail_page_") {

@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,6 +52,21 @@ type SignatureVault struct {
 	items   []SignatureItem
 	fileMap map[string]string // id -> png path
 	nextSeq uint64
+	logger  *slog.Logger
+}
+
+// SetLogger overrides the vault logger (so dynamic session log levels apply).
+func (v *SignatureVault) SetLogger(l *slog.Logger) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.logger = l
+}
+
+func (v *SignatureVault) log() *slog.Logger {
+	if v.logger != nil {
+		return v.logger.With("component", "vault")
+	}
+	return pluginapi.DefaultLogger().With("component", "vault")
 }
 
 func NewSignatureVault(dataDir string) *SignatureVault {
@@ -61,7 +77,7 @@ func NewSignatureVault(dataDir string) *SignatureVault {
 		fileMap: make(map[string]string),
 	}
 	if err := v.loadIndex(); err != nil {
-		pluginapi.DefaultLogger().With("component", "vault").Warn("failed to load signature vault index", "err", pluginapi.RedactString(err.Error()))
+		v.log().Warn("failed to load signature vault index", "err", pluginapi.RedactString(err.Error()))
 	}
 	return v
 }

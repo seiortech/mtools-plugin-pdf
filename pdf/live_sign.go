@@ -138,6 +138,7 @@ func (u *LiveUI) clearPlacementAssetsLocked(session *pluginapi.UISession) {
 func (u *LiveUI) applyLoadedSignPDFLocked(item liveFileItem, session *pluginapi.UISession) {
 	if item.PageCount <= 0 {
 		u.signErrMsg = u.t("pdf.sign_open_failed", "Failed to open PDF or PDF has no pages.")
+		u.loggerLocked(session).Warn("sign pdf open failed", "component", "sign", "pages", item.PageCount)
 		return
 	}
 	u.signFile = &item

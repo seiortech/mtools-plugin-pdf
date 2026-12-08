@@ -289,14 +289,27 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 				u.resultMsg = u.t("pdf.complete", "Completed")
 			}
 			if u.history != nil && len(res.Outputs) > 0 {
-				_ = u.history.Add(pdfeng.HistoryItem{
+				outFile := res.Outputs[0]
+				title := filepath.Base(outFile)
+				if title == "" || title == "." {
+					title = string(pdfJob.Op)
+				}
+				if hErr := u.history.Add(pdfeng.HistoryItem{
 					ID:          fmt.Sprintf("pdf-%d", time.Now().UnixNano()),
 					Operation:   string(pdfJob.Op),
-					Summary:     u.resultMsg,
-					OutputFile:  res.Outputs[0],
-					FileCount:   len(pdfJob.InputFiles),
-					CompletedAt: time.Now(),
-				})
+					Title:       title,
+					Summary:     pluginapi.RedactString(u.resultMsg),
+					OutputFile:  outFile,
+					OutputDir:   filepath.Dir(outFile),
+					Outputs:     append([]string(nil), res.Outputs...),
+					FileCount:   len(res.Outputs),
+					Status:      "done",
+					CompletedAt: time.Now().UTC(),
+				}); hErr != nil {
+					log.Warn("failed to record live job history", "err", pluginapi.RedactString(hErr.Error()))
+				} else {
+					u.historyItems = u.history.All()
+				}
 			}
 			if pdfJob.Op == pdfeng.OpOffice && len(converted) > 0 {
 				u.officePreviewFiles = converted

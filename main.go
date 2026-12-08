@@ -91,6 +91,30 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 			return
 		}
 		log.Info("action completed", "outputs", len(res.Outputs), "duration_ms", dur)
+		if p.Action != "fetch_pdfium" && len(res.Outputs) > 0 {
+			if dd := strings.TrimSpace(p.Settings[pluginapi.SettingPluginDataDir]); dd != "" {
+				outFile := res.Outputs[0]
+				title := filepath.Base(outFile)
+				if title == "" || title == "." {
+					title = p.Action
+				}
+				store := pdf.NewHistoryStore(filepath.Clean(dd))
+				if hErr := store.Add(pdf.HistoryItem{
+					ID:          fmt.Sprintf("pdf-rpc-%d", time.Now().UnixNano()),
+					Operation:   p.Action,
+					Title:       title,
+					Summary:     pluginapi.RedactString(res.Summary),
+					OutputFile:  outFile,
+					OutputDir:   filepath.Dir(outFile),
+					Outputs:     append([]string(nil), res.Outputs...),
+					FileCount:   len(res.Outputs),
+					Status:      "done",
+					CompletedAt: time.Now().UTC(),
+				}); hErr != nil {
+					log.Warn("failed to record rpc history", "err", pluginapi.RedactString(hErr.Error()))
+				}
+			}
+		}
 	}()
 
 	switch p.Action {

@@ -283,7 +283,7 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 	}, pageNodes...)
 
 	stageChildren := make([]pluginapi.UINode, 0, 3)
-	if u.previewEngineErr != nil {
+	if u.previewEngineErr != nil && u.activeTab != "images" {
 		stageChildren = append(stageChildren, u.buildPDFiumBannerLocked())
 	}
 	stageChildren = append(stageChildren, viewportNode, u.buildStageFooterBarLocked(includedMap))
