@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -17,7 +18,7 @@ func TestPDFSurfacesValidation(t *testing.T) {
 		Schema:       1,
 		ID:           "com.mtools.pdf",
 		Name:         "PDF Utility",
-		Version:      "1.0.0",
+		Version:      pluginVersion,
 		Platform:     "darwin-arm64",
 		Publisher:    pluginapi.Publisher{Name: "mtools Team", PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
 		Capabilities: []pluginapi.Capability{pluginapi.Process, pluginapi.FilesRead, pluginapi.FilesWrite, pluginapi.UILive},
@@ -37,5 +38,22 @@ func TestPDFSurfacesValidation(t *testing.T) {
 	}
 	if doc.Tools[0].Live == nil || !doc.Tools[0].Live.FullBleed {
 		t.Fatalf("expected full_bleed=true on pdf Live UI surface, got %+v", doc.Tools[0].Live)
+	}
+}
+
+func TestVersionMatchesManifest(t *testing.T) {
+	data, err := os.ReadFile("manifest.json")
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	var m pluginapi.Manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("unmarshal manifest.json: %v", err)
+	}
+	if _, err := pluginapi.CompareVersions(m.Version, m.Version); err != nil {
+		t.Fatalf("manifest version %q invalid: %v", m.Version, err)
+	}
+	if m.Version != pluginVersion {
+		t.Fatalf("pluginVersion = %q, want manifest.json version %q", pluginVersion, m.Version)
 	}
 }

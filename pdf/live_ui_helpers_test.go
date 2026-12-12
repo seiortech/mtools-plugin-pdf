@@ -126,7 +126,7 @@ func startPDFHarness(t *testing.T, assetsDir string, live *LiveUI) *liveHarness 
 	t.Setenv("MTOOLS_UI_ASSETS", assetsDir)
 	inRead, inWrite := io.Pipe()
 	outRead, outWrite := io.Pipe()
-	id := pluginapi.InitializeResult{Protocol: pluginapi.Protocol, PluginID: "com.mtools.pdf", Version: "1.0.0"}
+	id := pluginapi.InitializeResult{Protocol: pluginapi.Protocol, PluginID: "com.mtools.pdf", Version: "0.2.2"}
 
 	done := make(chan error, 1)
 	go func() {

@@ -493,7 +493,7 @@ func runMain() int {
 	identity := pluginapi.InitializeResult{
 		Protocol: pluginapi.Protocol,
 		PluginID: "com.mtools.pdf",
-		Version:  "1.0.0",
+		Version:  pluginVersion,
 	}
 	server := &pdfServer{}
 	live := pdfui.NewLiveUI()
@@ -503,6 +503,10 @@ func runMain() int {
 	}
 	return 0
 }
+
+// pluginVersion is the plugin version matching manifest.json; release builds
+// may inject it via -ldflags "-X main.pluginVersion=<X.Y.Z>".
+var pluginVersion = "0.2.2"
 
 func main() {
 	os.Exit(runMain())
