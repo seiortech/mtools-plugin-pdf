@@ -170,6 +170,7 @@ func (v *SignatureVault) loadIndex() error {
 
 	var items []SignatureItem
 	if err := json.Unmarshal(data, &items); err != nil {
+		_ = replaceFileAtomic(v.indexPath(), v.indexPath()+".corrupt")
 		return err
 	}
 
@@ -296,8 +297,9 @@ func (v *SignatureVault) MigrateLegacyVaultIfEmpty(legacySignaturesDir string) (
 		}
 		tmpPNG := tmpFile.Name()
 		_, wErr := tmpFile.Write(pngBytes)
+		sErr := tmpFile.Sync()
 		cErr := tmpFile.Close()
-		if wErr != nil || cErr != nil {
+		if wErr != nil || sErr != nil || cErr != nil {
 			_ = os.Remove(tmpPNG)
 			continue
 		}
@@ -413,6 +415,10 @@ func (v *SignatureVault) Save(name string, sourceKind string, width, height int,
 		_ = tmpFile.Close()
 		return SignatureItem{}, err
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return SignatureItem{}, err
+	}
 	if err := tmpFile.Close(); err != nil {
 		return SignatureItem{}, err
 	}
@@ -457,6 +463,28 @@ func (v *SignatureVault) LoadImage(id string) (image.Image, error) {
 		return nil, err
 	}
 	return png.Decode(bytes.NewReader(data))
+}
+
+// Rename updates the display name of a saved signature in the vault.
+func (v *SignatureVault) Rename(id, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("signature name cannot be empty")
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.items {
+		if v.items[i].ID == id {
+			prev := v.items[i].Name
+			v.items[i].Name = name
+			if err := v.saveIndexLocked(); err != nil {
+				v.items[i].Name = prev
+				return err
+			}
+			return nil
+		}
+	}
+	return ErrSignatureNotFound
 }
 
 // Delete removes a signature by ID from the vault.

@@ -22,7 +22,7 @@ import (
 )
 
 func (u *LiveUI) canRunLocked() bool {
-	if u.running || u.probing {
+	if u.running || (u.probing && u.probingTab == u.activeTab) {
 		return false
 	}
 	if strings.TrimSpace(u.outputDir) == "" || !filepath.IsAbs(u.outputDir) {
@@ -40,8 +40,36 @@ func (u *LiveUI) canRunLocked() bool {
 			ranges, errMsg := u.validatePageRange(u.splitPageRange, maxPage)
 			return errMsg == "" && len(ranges) > 0
 		}
+		if u.splitMode == "maxsize" {
+			v, err := strconv.ParseFloat(strings.TrimSpace(u.splitMaxMB), 64)
+			return err == nil && v > 0
+		}
+		if u.splitMode == "bookmarks" {
+			return true
+		}
 		_, errMsg := u.validateSplitSpan(u.splitSpan)
 		return errMsg == ""
+	case "organize":
+		return u.organizeFile != nil && len(u.organizeOps) > 0
+	case "convert":
+		if u.convertSubMode == "office" {
+			return len(u.officeFiles) >= 1
+		}
+		if u.convertSubMode == "text_ocr" {
+			return false
+		}
+		return len(u.imageFiles) >= 1
+	case "protect":
+		if u.protectFile == nil || u.protectFile.Path == "" {
+			return false
+		}
+		if u.protectSubMode == "password" {
+			return strings.TrimSpace(u.encUserPW) != "" || strings.TrimSpace(u.encOwnerPW) != ""
+		}
+		if u.protectSubMode == "watermark" && u.wmMode != "bates" {
+			return strings.TrimSpace(u.wmText) != ""
+		}
+		return true
 	case "images":
 		return len(u.imageFiles) >= 1
 	case "office":
@@ -101,6 +129,9 @@ func (u *LiveUI) validatePageRange(raw string, maxPage int) ([]string, string) {
 			if e1 != nil || e2 != nil || start < 1 || end < 1 {
 				return nil, fmt.Sprintf(u.t("pdf.err_range_min", "Invalid page range %q. Page numbers must be >= 1."), part)
 			}
+			if start > end {
+				return nil, fmt.Sprintf(u.t("pdf.err_range_order", "Invalid page range %q. Start page cannot exceed end page."), part)
+			}
 			if maxPage > 0 && (start > maxPage || end > maxPage) {
 				return nil, fmt.Sprintf(u.t("pdf.err_range_bounds", "Page range %q exceeds document length (%d pages)."), part, maxPage)
 			}
@@ -137,10 +168,19 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 		for i, f := range u.mergeFiles {
 			inFiles[i] = f.Path
 		}
-		pdfJob = pdfeng.PDFJob{
-			Op:         pdfeng.OpMerge,
-			InputFiles: inFiles,
-			OutputFile: outFile,
+		if u.mergeInterleave && len(u.mergeFiles) == 2 {
+			pdfJob = pdfeng.PDFJob{
+				Op:          pdfeng.OpMergeInterleave,
+				InputFiles:  inFiles,
+				OutputFile:  outFile,
+				ReverseBack: u.mergeReverseBack,
+			}
+		} else {
+			pdfJob = pdfeng.PDFJob{
+				Op:         pdfeng.OpMerge,
+				InputFiles: inFiles,
+				OutputFile: outFile,
+			}
 		}
 	case "split":
 		if u.splitFile == nil || u.splitFile.Path == "" {
@@ -167,6 +207,24 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 				OutputFile: outFile,
 				PageRanges: ranges,
 			}
+		} else if u.splitMode == "bookmarks" {
+			pdfJob = pdfeng.PDFJob{
+				Op:         pdfeng.OpSplitBookmarks,
+				InputFiles: []string{u.splitFile.Path},
+				OutputDir:  u.outputDir,
+			}
+		} else if u.splitMode == "maxsize" {
+			mb, err := strconv.ParseFloat(strings.TrimSpace(u.splitMaxMB), 64)
+			if err != nil || mb <= 0 {
+				u.inlineError = u.t("pdf.err_split_span", "Pages per file must be a whole number >= 1.")
+				return
+			}
+			pdfJob = pdfeng.PDFJob{
+				Op:         pdfeng.OpSplitMaxSize,
+				InputFiles: []string{u.splitFile.Path},
+				OutputDir:  u.outputDir,
+				SplitMaxMB: mb,
+			}
 		} else {
 			span, errMsg := u.validateSplitSpan(u.splitSpan)
 			if errMsg != "" {
@@ -180,6 +238,165 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 				OutputDir:  u.outputDir,
 				PageSpan:   span,
 			}
+		}
+	case "organize":
+		if u.organizeFile == nil || len(u.organizeOps) == 0 {
+			u.inlineError = u.t("pdf.err_select_pdf", "Select a PDF file first.")
+			return
+		}
+		outFile := explicitOutFile
+		if outFile == "" {
+			outFile = filepath.Join(u.outputDir, normalizePDFName(u.organizeOutputName, "organized.pdf"))
+		}
+		opsCopy := make([]pdfeng.PageOrganizeOp, len(u.organizeOps))
+		copy(opsCopy, u.organizeOps)
+		pdfJob = pdfeng.PDFJob{
+			Op:          pdfeng.OpOrganize,
+			InputFiles:  []string{u.organizeFile.Path},
+			OutputFile:  outFile,
+			OrganizeOps: opsCopy,
+		}
+	case "convert":
+		if u.convertSubMode == "office" {
+			if len(u.officeFiles) == 0 {
+				u.inlineError = u.t("pdf.err_need_office", "Select at least one Office document.")
+				return
+			}
+			inFiles := make([]string, len(u.officeFiles))
+			for i, f := range u.officeFiles {
+				inFiles[i] = f.Path
+			}
+			pdfJob = pdfeng.PDFJob{
+				Op:           pdfeng.OpOffice,
+				InputFiles:   inFiles,
+				OutputDir:    u.outputDir,
+				SofficePath:  u.sofficePath,
+				OfficeEngine: u.officeEngine,
+			}
+		} else if u.convertSubMode == "images" {
+			if len(u.imageFiles) == 0 {
+				u.inlineError = u.t("pdf.err_need_image", "Select at least one image.")
+				return
+			}
+			outFile := explicitOutFile
+			if outFile == "" {
+				outFile = filepath.Join(u.outputDir, normalizePDFName(u.imageOutputName, "images.pdf"))
+			}
+			inFiles := make([]string, len(u.imageFiles))
+			for i, f := range u.imageFiles {
+				inFiles[i] = f.Path
+			}
+			pdfJob = pdfeng.PDFJob{
+				Op:         pdfeng.OpImages,
+				InputFiles: inFiles,
+				OutputFile: outFile,
+			}
+		} else {
+			return
+		}
+	case "protect":
+		if u.protectFile == nil || u.protectFile.Path == "" {
+			u.inlineError = u.t("pdf.err_select_pdf", "Select a PDF file first.")
+			return
+		}
+		outFile := explicitOutFile
+		if outFile == "" {
+			outFile = filepath.Join(u.outputDir, normalizePDFName(u.protectOutputName, "protected.pdf"))
+		}
+		switch u.protectSubMode {
+		case "optimize":
+			pdfJob = pdfeng.PDFJob{
+				Op:         pdfeng.OpOptimize,
+				InputFiles: []string{u.protectFile.Path},
+				OutputFile: outFile,
+				OptimizeOpts: pdfeng.OptimizeOptions{
+					ScrubMetadata:    u.optScrubMeta,
+					ScrubAnnotations: u.optScrubAnnots,
+					ScrubAttachments: u.optScrubAttach,
+					ScrubBookmarks:   u.optScrubBookmarks,
+				},
+			}
+		case "password":
+			if u.encMode == "unlock" {
+				pdfJob = pdfeng.PDFJob{
+					Op:             pdfeng.OpUnlock,
+					InputFiles:     []string{u.protectFile.Path},
+					OutputFile:     outFile,
+					UnlockPassword: u.encUserPW,
+				}
+			} else {
+				pdfJob = pdfeng.PDFJob{
+					Op:         pdfeng.OpProtect,
+					InputFiles: []string{u.protectFile.Path},
+					OutputFile: outFile,
+					ProtectOpts: pdfeng.ProtectOptions{
+						UserPassword:  u.encUserPW,
+						OwnerPassword: u.encOwnerPW,
+						AllowPrint:    u.encAllowPrint,
+						AllowModify:   u.encAllowModify,
+						AllowExtract:  u.encAllowExtract,
+					},
+				}
+			}
+		case "watermark":
+			if u.wmMode == "bates" {
+				startNum, _ := strconv.Atoi(strings.TrimSpace(u.batesStart))
+				digits, _ := strconv.Atoi(strings.TrimSpace(u.batesDigits))
+				pdfJob = pdfeng.PDFJob{
+					Op:         pdfeng.OpBates,
+					InputFiles: []string{u.protectFile.Path},
+					OutputFile: outFile,
+					BatesOpts: pdfeng.BatesOptions{
+						Prefix:   u.batesPrefix,
+						StartNum: startNum,
+						Digits:   digits,
+					},
+				}
+			} else {
+				pdfJob = pdfeng.PDFJob{
+					Op:         pdfeng.OpWatermark,
+					InputFiles: []string{u.protectFile.Path},
+					OutputFile: outFile,
+					WatermarkOpts: pdfeng.WatermarkOptions{
+						Text:     u.wmText,
+						Position: u.wmPos,
+						Opacity:  u.wmOpacity,
+						Rotation: u.wmRotation,
+						OnTop:    u.wmOnTop,
+					},
+				}
+			}
+		case "redact":
+			if len(u.redactBoxes) == 0 {
+				u.inlineError = u.t("pdf.err_redact_empty", "Add at least one redaction box first.")
+				return
+			}
+			boxes := make([]pdfeng.RedactionBox, len(u.redactBoxes))
+			copy(boxes, u.redactBoxes)
+			u.runRedactJobLocked(ctx, session, u.protectFile.Path, outFile, boxes)
+			return
+		case "forms":
+			if len(u.formValues) > 0 {
+				vals := make(map[string]string, len(u.formValues))
+				for k, v := range u.formValues {
+					vals[k] = v
+				}
+				u.runFillFormsJobLocked(ctx, session, u.protectFile.Path, outFile, vals, true)
+				return
+			}
+			dpi := 0.0
+			if u.flattenRaster {
+				dpi = 150
+			}
+			pdfJob = pdfeng.PDFJob{
+				Op:              pdfeng.OpFlatten,
+				InputFiles:      []string{u.protectFile.Path},
+				OutputFile:      outFile,
+				FlattenRenderer: u.renderer,
+				FlattenDPI:      dpi,
+			}
+		default:
+			return
 		}
 	case "images":
 		if len(u.imageFiles) == 0 {
@@ -331,6 +548,134 @@ func (u *LiveUI) startJobLocked(ctx context.Context, session *pluginapi.UISessio
 		}
 		_ = u.renderAndSend(session)
 	}()
+}
+
+func (u *LiveUI) runRedactJobLocked(ctx context.Context, session *pluginapi.UISession, inPath, outFile string, boxes []pdfeng.RedactionBox) {
+	baseCtx := ctx
+	if u.sessionCtx != nil {
+		baseCtx = u.sessionCtx
+	}
+	log := u.loggerLocked(session)
+	jobCtx, cancel := context.WithCancel(pluginapi.WithLogger(baseCtx, log))
+	u.jobGen++
+	curGen := u.jobGen
+	u.jobCancel = cancel
+	u.running = true
+	u.jobTab = "protect"
+	u.inlineError = ""
+	u.clearResultLocked()
+	u.progress = 20
+	u.progressMsg = u.t("pdf.redact_running", "Applying permanent redactions...")
+	ren := u.renderer
+
+	u.workerWG.Add(1)
+	go func() {
+		defer u.workerWG.Done()
+		defer cancel()
+		err := pdfeng.RedactPDF(jobCtx, inPath, outFile, ren, boxes, 200)
+		u.mu.Lock()
+		if u.jobGen == curGen {
+			u.running = false
+			u.jobCancel = nil
+			u.progress = 100
+			u.progressMsg = ""
+			if err != nil {
+				u.inlineError = u.mapPDFErrorLocked(err)
+			} else {
+				u.resultOutputs = []string{outFile}
+				u.resultMsg = fmt.Sprintf(u.t("pdf.redact_done_fmt", "Redacted %d region(s) into %s"), len(boxes), filepath.Base(outFile))
+				u.lastGeneratedPDF = outFile
+				u.lastGeneratedPDFExists = true
+			}
+		}
+		u.mu.Unlock()
+		_ = u.renderAndSend(session)
+	}()
+}
+
+func (u *LiveUI) runFillFormsJobLocked(ctx context.Context, session *pluginapi.UISession, inPath, outFile string, values map[string]string, lockAfter bool) {
+	baseCtx := ctx
+	if u.sessionCtx != nil {
+		baseCtx = u.sessionCtx
+	}
+	log := u.loggerLocked(session)
+	jobCtx, cancel := context.WithCancel(pluginapi.WithLogger(baseCtx, log))
+	u.jobGen++
+	curGen := u.jobGen
+	u.jobCancel = cancel
+	u.running = true
+	u.jobTab = "protect"
+	u.inlineError = ""
+	u.clearResultLocked()
+	u.progress = 20
+	u.progressMsg = u.t("pdf.forms_running", "Filling and locking form fields...")
+
+	u.workerWG.Add(1)
+	go func() {
+		defer u.workerWG.Done()
+		defer cancel()
+		err := pdfeng.FillFormFields(jobCtx, inPath, outFile, values, lockAfter)
+		u.mu.Lock()
+		if u.jobGen == curGen {
+			u.running = false
+			u.jobCancel = nil
+			u.progress = 100
+			u.progressMsg = ""
+			if err != nil {
+				u.inlineError = u.mapPDFErrorLocked(err)
+			} else {
+				u.resultOutputs = []string{outFile}
+				u.resultMsg = fmt.Sprintf(u.t("pdf.forms_done_fmt", "Saved form PDF to %s"), filepath.Base(outFile))
+				u.lastGeneratedPDF = outFile
+				u.lastGeneratedPDFExists = true
+			}
+		}
+		u.mu.Unlock()
+		_ = u.renderAndSend(session)
+	}()
+}
+
+func (u *LiveUI) buildActiveJobSpecLocked() (pdfeng.PDFJob, string, bool) {
+	if !u.canRunLocked() {
+		return pdfeng.PDFJob{}, "", false
+	}
+	switch u.activeTab {
+	case "merge":
+		inFiles := make([]string, len(u.mergeFiles))
+		for i, f := range u.mergeFiles {
+			inFiles[i] = f.Path
+		}
+		outFile := filepath.Join(u.outputDir, normalizePDFName(u.mergeOutputName, "merged.pdf"))
+		op := pdfeng.OpMerge
+		if u.mergeInterleave && len(inFiles) == 2 {
+			op = pdfeng.OpMergeInterleave
+		}
+		return pdfeng.PDFJob{Op: op, InputFiles: inFiles, OutputFile: outFile, ReverseBack: u.mergeReverseBack}, filepath.Base(outFile), true
+	case "organize":
+		outFile := filepath.Join(u.outputDir, normalizePDFName(u.organizeOutputName, "organized.pdf"))
+		opsCopy := make([]pdfeng.PageOrganizeOp, len(u.organizeOps))
+		copy(opsCopy, u.organizeOps)
+		return pdfeng.PDFJob{Op: pdfeng.OpOrganize, InputFiles: []string{u.organizeFile.Path}, OutputFile: outFile, OrganizeOps: opsCopy}, filepath.Base(outFile), true
+	case "protect":
+		outFile := filepath.Join(u.outputDir, normalizePDFName(u.protectOutputName, "protected.pdf"))
+		switch u.protectSubMode {
+		case "optimize":
+			return pdfeng.PDFJob{Op: pdfeng.OpOptimize, InputFiles: []string{u.protectFile.Path}, OutputFile: outFile, OptimizeOpts: pdfeng.OptimizeOptions{ScrubMetadata: u.optScrubMeta, ScrubAnnotations: u.optScrubAnnots, ScrubAttachments: u.optScrubAttach, ScrubBookmarks: u.optScrubBookmarks}}, "Optimize: " + filepath.Base(outFile), true
+		case "password":
+			if u.encMode == "unlock" {
+				return pdfeng.PDFJob{Op: pdfeng.OpUnlock, InputFiles: []string{u.protectFile.Path}, OutputFile: outFile, UnlockPassword: u.encUserPW}, "Unlock: " + filepath.Base(outFile), true
+			}
+			return pdfeng.PDFJob{Op: pdfeng.OpProtect, InputFiles: []string{u.protectFile.Path}, OutputFile: outFile, ProtectOpts: pdfeng.ProtectOptions{UserPassword: u.encUserPW, OwnerPassword: u.encOwnerPW, AllowPrint: u.encAllowPrint, AllowModify: u.encAllowModify, AllowExtract: u.encAllowExtract}}, "Protect: " + filepath.Base(outFile), true
+		case "watermark":
+			if u.wmMode == "bates" {
+				startNum, _ := strconv.Atoi(strings.TrimSpace(u.batesStart))
+				digits, _ := strconv.Atoi(strings.TrimSpace(u.batesDigits))
+				return pdfeng.PDFJob{Op: pdfeng.OpBates, InputFiles: []string{u.protectFile.Path}, OutputFile: outFile, BatesOpts: pdfeng.BatesOptions{Prefix: u.batesPrefix, StartNum: startNum, Digits: digits}}, "Bates: " + filepath.Base(outFile), true
+			}
+			return pdfeng.PDFJob{Op: pdfeng.OpWatermark, InputFiles: []string{u.protectFile.Path}, OutputFile: outFile, WatermarkOpts: pdfeng.WatermarkOptions{Text: u.wmText, Position: u.wmPos, Opacity: u.wmOpacity, Rotation: u.wmRotation, OnTop: u.wmOnTop}}, "Watermark: " + filepath.Base(outFile), true
+		}
+	}
+	return pdfeng.PDFJob{}, "", false
 }
 
 func liveNode(id, kind string, props any, children ...pluginapi.UINode) pluginapi.UINode {

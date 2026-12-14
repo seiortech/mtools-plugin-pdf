@@ -14,6 +14,22 @@ func (u *LiveUI) buildModeControlsLocked() []pluginapi.UINode {
 			u.buildSectionHeaderLocked("pdf.merge.hdr", u.t("pdf.staged_files", "Staged Files"), len(u.mergeFiles), "pdf.merge.clear"),
 		}
 		nodes = append(nodes, u.buildFileListLocked("pdf.merge.item", u.mergeFiles, true, u.mergeListPage, "pdf.merge")...)
+		if len(u.mergeFiles) == 2 {
+			nodes = append(nodes,
+				liveNode("pdf.merge.interleave", pluginapi.UINodeToggle, pluginapi.UIToggleProps{
+					Label:    u.t("pdf.merge_interleave", "Interleave pages (duplex front/back)"),
+					Checked:  u.mergeInterleave,
+					Disabled: u.running,
+				}),
+			)
+			if u.mergeInterleave {
+				nodes = append(nodes, liveNode("pdf.merge.reverse_back", pluginapi.UINodeToggle, pluginapi.UIToggleProps{
+					Label:    u.t("pdf.merge_reverse_back", "Reverse back pages before interleaving"),
+					Checked:  u.mergeReverseBack,
+					Disabled: u.running,
+				}))
+			}
+		}
 		return nodes
 
 	case "split":
@@ -55,7 +71,6 @@ func (u *LiveUI) buildModeControlsLocked() []pluginapi.UINode {
 						}),
 						liveNode("pdf.split.info_meta", pluginapi.UINodeText, pluginapi.UITextProps{
 							Text:        meta,
-							Variant:     "muted",
 							FontSize:    11,
 							TabularNums: true,
 						}),
@@ -71,6 +86,8 @@ func (u *LiveUI) buildModeControlsLocked() []pluginapi.UINode {
 			Options: []pluginapi.SurfaceOption{
 				{Value: "all", Label: u.t("pdf.split_all", "Split by Page Span")},
 				{Value: "range", Label: u.t("pdf.split_range", "Extract Page Range")},
+				{Value: "bookmarks", Label: u.t("pdf.split_bookmarks", "Split by Bookmarks")},
+				{Value: "maxsize", Label: u.t("pdf.split_maxsize", "Split by Max Size (MB)")},
 			},
 		}))
 		if u.splitMode == "range" {
@@ -89,6 +106,25 @@ func (u *LiveUI) buildModeControlsLocked() []pluginapi.UINode {
 			if u.splitRangeErr != "" {
 				nodes = append(nodes, statusBox("pdf.split.range_err", "danger", u.t("pdf.status_error", "ERROR"), safeUIText(u.splitRangeErr, 512)))
 			}
+		} else if u.splitMode == "maxsize" {
+			nodes = append(nodes,
+				liveNode("pdf.split.maxmblbl", pluginapi.UINodeText, pluginapi.UITextProps{
+					Text:       u.t("pdf.split_max_mb_lbl", "Max File Size (MB)"),
+					FontSize:   12,
+					FontWeight: 700,
+				}),
+				liveNode("pdf.split.max_mb", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
+					Value:       u.splitMaxMB,
+					Placeholder: "5",
+					Disabled:    u.running,
+				}),
+			)
+		} else if u.splitMode == "bookmarks" {
+			nodes = append(nodes, liveNode("pdf.split.bm_hint", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:     u.t("pdf.split_bm_hint", "Splits at each top-level bookmark chapter."),
+				Variant:  "muted",
+				FontSize: 12,
+			}))
 		} else {
 			nodes = append(nodes,
 				liveNode("pdf.split.spanlbl", pluginapi.UINodeText, pluginapi.UITextProps{
@@ -108,6 +144,27 @@ func (u *LiveUI) buildModeControlsLocked() []pluginapi.UINode {
 		}
 		return nodes
 
+	case "organize":
+		return u.buildOrganizeSidebarLocked()
+
+	case "convert":
+		nodes := []pluginapi.UINode{u.buildConvertSubTabsLocked()}
+		switch u.convertSubMode {
+		case "office":
+			return append(nodes, u.buildOfficeModeControlsLocked()...)
+		case "text_ocr":
+			return append(nodes, u.buildTextOCRSidebarLocked()...)
+		default:
+			nodes = append(nodes, u.buildSectionHeaderLocked("pdf.images.hdr", u.t("pdf.staged_files", "Staged Files"), len(u.imageFiles), "pdf.images.clear"))
+			return append(nodes, u.buildFileListLocked("pdf.images.item", u.imageFiles, true, u.imageListPage, "pdf.images")...)
+		}
+
+	case "protect":
+		return u.buildProtectSidebarLocked()
+
+	case "compare":
+		return u.buildCompareSidebarLocked()
+
 	case "images":
 		nodes := []pluginapi.UINode{
 			u.buildSectionHeaderLocked("pdf.images.hdr", u.t("pdf.staged_files", "Staged Files"), len(u.imageFiles), "pdf.images.clear"),
@@ -116,6 +173,12 @@ func (u *LiveUI) buildModeControlsLocked() []pluginapi.UINode {
 		return nodes
 
 	case "office":
+		return u.buildOfficeModeControlsLocked()
+	}
+	return nil
+}
+
+func (u *LiveUI) buildOfficeModeControlsLocked() []pluginapi.UINode {
 		officeStatus := u.officeStatus
 		engineReady := officeStatus.HasAny()
 		switch u.officeEngine {
@@ -134,14 +197,14 @@ func (u *LiveUI) buildModeControlsLocked() []pluginapi.UINode {
 			liveNode("pdf.office.detect_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 				Label:    detectLabel,
 				Variant:  "secondary",
-				Height:   32,
+				Height:   36,
 				Disabled: u.detectingOffice,
 			}),
 			liveNode("pdf.office.settings_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 				Label:      u.t("pdf.btn_open_settings", "Open Settings"),
 				Variant:    "secondary",
 				HostAction: "open_app_settings",
-				Height:     32,
+				Height:     36,
 			}),
 		}
 		statusBoxNode := statusBox("pdf.office.status", "danger", u.t("pdf.status_missing", "MISSING"),
@@ -158,8 +221,6 @@ func (u *LiveUI) buildModeControlsLocked() []pluginapi.UINode {
 		}
 		nodes = append(nodes, u.buildFileListLocked("pdf.office.item", u.officeFiles, false, u.officeListPage, "pdf.office")...)
 		return nodes
-	}
-	return nil
 }
 
 func (u *LiveUI) buildSectionHeaderLocked(id, title string, count int, clearID string) pluginapi.UINode {
@@ -249,20 +310,23 @@ func (u *LiveUI) buildFileListLocked(prefix string, items []liveFileItem, reorde
 			}))
 		}
 
+		metaVariant := "muted"
+		if isActive {
+			metaVariant = ""
+		}
 		infoCol := liveNode(id+".info", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 			Gap:  2,
 			Grow: true,
 		},
 			liveNode(id+".jump", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-				Label:    safeUIText(it.Name, 120),
-				Variant:  "ghost",
-				Selected: isActive,
-				Height:   32,
-				Tooltip:  safeUIText(meta, 256),
+				Label:   safeUIText(it.Name, 120),
+				Variant: "ghost",
+				Height:  36,
+				Tooltip: safeUIText(meta, 256),
 			}),
 			liveNode(id+".meta", pluginapi.UINodeText, pluginapi.UITextProps{
 				Text:        safeUIText(meta, 120),
-				Variant:     "muted",
+				Variant:     metaVariant,
 				FontSize:    11,
 				TabularNums: true,
 				SingleLine:  true,
@@ -271,9 +335,21 @@ func (u *LiveUI) buildFileListLocked(prefix string, items []liveFileItem, reorde
 		rowChildren = append(rowChildren, infoCol)
 
 		if reorderable {
+			gripTip := u.t("pdf.drag_reorder", "Drag to reorder")
 			upTip := u.t("pdf.move_up", "Move Up")
 			downTip := u.t("pdf.move_down", "Move Down")
 			rowChildren = append(rowChildren,
+				liveNode(id+".grip", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:       gripTip,
+					Icon:        "grip",
+					IconOnly:    true,
+					Variant:     "ghost",
+					Width:       36,
+					Height:      36,
+					Disabled:    u.running,
+					Tooltip:     gripTip,
+					DragPayload: fmt.Sprintf("queue:%s:%d", u.activeTab, i),
+				}),
 				liveNode(id+".up", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:    upTip,
 					Icon:     "chevron-up",
@@ -303,8 +379,8 @@ func (u *LiveUI) buildFileListLocked(prefix string, items []liveFileItem, reorde
 				Icon:     "close",
 				IconOnly: true,
 				Variant:  "ghost",
-				Width:    32,
-				Height:   32,
+				Width:    36,
+				Height:   36,
 				Disabled: u.running,
 				Tooltip:  rmTip,
 			}),
@@ -317,6 +393,8 @@ func (u *LiveUI) buildFileListLocked(prefix string, items []liveFileItem, reorde
 			Surface:     rowSurface,
 			BorderSides: borderSides,
 			BorderToken: borderToken,
+			DropTarget:  reorderable,
+			DropEdge:    reorderable,
 		}, rowChildren...))
 	}
 

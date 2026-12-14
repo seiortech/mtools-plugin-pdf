@@ -102,7 +102,7 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 	pdfCtx, err := api.ReadAndValidate(ctx, f, conf)
 	if err != nil {
 		if isPDFPasswordErr(err) {
-			return fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+			return fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
 		}
 		log.Error("failed to read input pdf", "file", filepath.Base(req.InFile), "err", pluginapi.RedactString(err.Error()))
 		return fmt.Errorf("read pdf context: %w", err)
@@ -153,7 +153,8 @@ func SignPDF(ctx context.Context, req SignRequest, progress func(done float64, m
 			return fmt.Errorf("%w: page %d (total %d)", ErrInvalidPageNum, sig.Page, len(pageDims))
 		}
 		if !isFiniteFloat(sig.X) || !isFiniteFloat(sig.Y) || !isFiniteFloat(sig.Width) || !isFiniteFloat(sig.Height) ||
-			!isFiniteFloat(sig.Rotation) || !isFiniteFloat(sig.Opacity) {
+			!isFiniteFloat(sig.Rotation) || !isFiniteFloat(sig.Opacity) ||
+			!isFiniteFloat(sig.Crop.X) || !isFiniteFloat(sig.Crop.Y) || !isFiniteFloat(sig.Crop.W) || !isFiniteFloat(sig.Crop.H) {
 			return ErrInvalidPlacement
 		}
 		if sig.Width <= 0 || sig.Height <= 0 {

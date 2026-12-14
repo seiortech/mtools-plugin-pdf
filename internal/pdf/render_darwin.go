@@ -313,6 +313,9 @@ func (r *DarwinCoreGraphicsRenderer) RenderPage(ctx context.Context, pdfPath str
 
 	doc, cleanup, err := openCGDoc(pdfPath)
 	if err != nil {
+		if errors.Is(err, ErrPasswordRequired) {
+			return nil, err
+		}
 		if _, statErr := os.Stat(pdfPath); statErr != nil {
 			return nil, err
 		}

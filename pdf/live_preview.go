@@ -182,6 +182,47 @@ func (u *LiveUI) stageFilesLocked(ctx context.Context, tab string, paths []strin
 			u.officePreviewFiles = nil
 			u.scrollSmooth = false
 			u.rebuildPreviewLocked(session, true)
+		case "organize":
+			if len(items) > 0 {
+				if items[0].PageCount <= 0 {
+					u.inlineError = u.t("pdf.sign_open_failed", "Failed to open PDF or PDF has no pages.")
+					return
+				}
+				u.organizeFile = &items[0]
+				u.initOrganizeOpsLocked(items[0].PageCount)
+				u.scrollSmooth = false
+				u.rebuildPreviewLocked(session, true)
+			}
+		case "protect":
+			if len(items) > 0 {
+				if items[0].PageCount <= 0 {
+					u.inlineError = u.t("pdf.sign_open_failed", "Failed to open PDF or PDF has no pages.")
+					return
+				}
+				u.protectFile = &items[0]
+				u.scrollSmooth = false
+				u.rebuildPreviewLocked(session, true)
+			}
+		case "text_ocr":
+			if len(items) > 0 {
+				if items[0].PageCount <= 0 {
+					u.inlineError = u.t("pdf.sign_open_failed", "Failed to open PDF or PDF has no pages.")
+					return
+				}
+				u.textFile = &items[0]
+				u.scrollSmooth = false
+				u.rebuildPreviewLocked(session, true)
+			}
+		case "compare_a":
+			if len(items) > 0 && items[0].PageCount > 0 {
+				u.compareFileA = &items[0]
+				u.comparePage = 1
+			}
+		case "compare_b":
+			if len(items) > 0 && items[0].PageCount > 0 {
+				u.compareFileB = &items[0]
+				u.comparePage = 1
+			}
 		}
 	}
 
@@ -196,6 +237,7 @@ func (u *LiveUI) stageFilesLocked(ctx context.Context, tab string, paths []strin
 	}
 
 	u.probing = true
+	u.probingTab = tab
 	baseCtx := u.sessionCtx
 	if baseCtx == nil {
 		baseCtx = ctx
@@ -230,6 +272,7 @@ func (u *LiveUI) stageFilesLocked(ctx context.Context, tab string, paths []strin
 			return
 		}
 		u.probing = false
+		u.probingTab = ""
 		applyItems(items, 0)
 		u.mu.Unlock()
 		_ = u.renderAndSend(session)
@@ -303,6 +346,50 @@ func (u *LiveUI) rebuildPreviewLocked(session *pluginapi.UISession, resetScroll 
 	case "office":
 		if len(u.officePreviewFiles) > 0 {
 			addPDFFiles(u.officePreviewFiles)
+		}
+	case "organize":
+		if u.organizeFile != nil {
+			addPDFFiles([]liveFileItem{*u.organizeFile})
+		}
+	case "protect":
+		if u.protectFile != nil {
+			addPDFFiles([]liveFileItem{*u.protectFile})
+		}
+	case "convert":
+		switch u.convertSubMode {
+		case "office":
+			if len(u.officePreviewFiles) > 0 {
+				addPDFFiles(u.officePreviewFiles)
+			}
+		case "text_ocr":
+			if u.textFile != nil {
+				addPDFFiles([]liveFileItem{*u.textFile})
+			}
+		default:
+			for idx, it := range u.imageFiles {
+				w, h := defaultPageW, defaultPageH
+				if it.ImgW > 0 && it.ImgH > 0 {
+					w = defaultPageW
+					h = defaultPageW * (it.ImgH / it.ImgW)
+					if h < 180 {
+						h = 180
+					}
+					if h > 1100 {
+						h = 1100
+					}
+				}
+				pages = append(pages, previewPage{
+					Kind:       "image",
+					SourcePath: it.Path,
+					SourceName: it.Name,
+					SourceIdx:  idx,
+					PDFPage:    1,
+					GlobalPage: len(pages) + 1,
+					W:          w,
+					H:          h,
+					ImageAsset: it.AssetRef,
+				})
+			}
 		}
 	case "sign":
 		if u.signFile != nil {
@@ -392,6 +479,8 @@ func (u *LiveUI) setZoomLocked(z float64, session *pluginapi.UISession) bool {
 	if targetY > maxScrollTargetY {
 		targetY = maxScrollTargetY
 	}
+	u.targetScrollX = 0
+	u.scrollHasX = false
 	u.targetScrollY = targetY
 	u.scrollSmooth = false
 	u.scrollSeq++
@@ -454,6 +543,7 @@ func (u *LiveUI) jumpToPageLocked(globalPage int, session *pluginapi.UISession) 
 	u.currentPage = globalPage
 	u.scrollSeq++
 	u.scrollSmooth = true
+	u.scrollHasX = false
 	u.targetScrollY = targetY
 	u.triggerVisiblePageRendersLocked(session)
 	return true
@@ -480,8 +570,7 @@ func (u *LiveUI) handleViewportScrollLocked(val string, session *pluginapi.UISes
 		return false
 	}
 	if e3 == nil && cw > 0 {
-		u.viewportW = cw
-		u.viewportFromScroll = true
+		u.previewPaneW = cw
 	}
 	if e4 == nil && ch > 0 {
 		u.viewportH = ch
@@ -526,10 +615,65 @@ func (u *LiveUI) handleViewportScrollLocked(val string, session *pluginapi.UISes
 }
 
 func (u *LiveUI) handleViewportZoomLocked(val string, session *pluginapi.UISession) bool {
-	factor, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+	parts := strings.Split(strings.TrimSpace(val), ",")
+	factor, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
 	if err != nil || factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
 		return false
 	}
-	nextZoom := u.effectiveZoomLocked() * factor
-	return u.setZoomLocked(nextZoom, session)
+	oldZoom := u.effectiveZoomLocked()
+	nextZoom := oldZoom * factor
+	if len(parts) < 3 {
+		return u.setZoomLocked(nextZoom, session)
+	}
+	cx, e1 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+	cy, e2 := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
+	if e1 != nil || e2 != nil || math.IsNaN(cx) || math.IsInf(cx, 0) || math.IsNaN(cy) || math.IsInf(cy, 0) || cx < 0 || cy < 0 {
+		return u.setZoomLocked(nextZoom, session)
+	}
+	if nextZoom < minZoomFactor {
+		nextZoom = minZoomFactor
+	} else if nextZoom > maxZoomFactor {
+		nextZoom = maxZoomFactor
+	}
+	if math.Abs(nextZoom-oldZoom) < 0.002 {
+		return false
+	}
+	ratio := nextZoom / oldZoom
+	u.zoom = nextZoom
+	if len(u.previewPages) == 0 {
+		return true
+	}
+	newX := (u.targetScrollX+cx)*ratio - cx
+	if newX < 0 {
+		newX = 0
+	} else if newX > maxScrollTargetY {
+		newX = maxScrollTargetY
+	}
+	newY := (u.scrollY+cy)*ratio - cy
+	if newY < 0 {
+		newY = 0
+	} else if newY > maxScrollTargetY {
+		newY = maxScrollTargetY
+	}
+	u.targetScrollX = newX
+	u.scrollHasX = true
+	u.targetScrollY = newY
+	u.scrollSmooth = false
+	u.scrollSeq++
+
+	if u.zoomDebounce != nil {
+		u.zoomDebounce.Stop()
+	}
+	docGen := u.docGen
+	sCtx := u.sessionCtx
+	u.zoomDebounce = time.AfterFunc(100*time.Millisecond, func() {
+		u.mu.Lock()
+		if u.docGen != docGen || len(u.previewPages) == 0 || (sCtx != nil && sCtx.Err() != nil) {
+			u.mu.Unlock()
+			return
+		}
+		u.triggerVisiblePageRendersLocked(session)
+		u.mu.Unlock()
+	})
+	return true
 }

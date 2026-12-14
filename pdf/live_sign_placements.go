@@ -35,6 +35,7 @@ func (u *LiveUI) placeSignatureAtLocked(img image.Image, sourceID string, page i
 	x = min(max(x, 0), max(dims.W-sigW, 0))
 	y = min(max(y, 0), max(dims.H-sigH, 0))
 
+	u.pushUndoLocked()
 	u.nextSigSeq++
 	id := fmt.Sprintf("sig_%d", u.nextSigSeq)
 	pl := pdfeng.PlacedSignature{
@@ -212,6 +213,7 @@ func (u *LiveUI) movePlacementLocked(id string, canvasX, canvasY float64) bool {
 			if u.placements[i].Locked {
 				return false
 			}
+			u.pushUndoLocked()
 			dims := u.signPageDimsAtLocked(u.placements[i].Page)
 			u.placements[i].X = min(max(px, 0), max(dims.W-u.placements[i].Width, 0))
 			u.placements[i].Y = min(max(py, 0), max(dims.H-u.placements[i].Height, 0))
@@ -233,6 +235,7 @@ func (u *LiveUI) resizePlacementLocked(id string, canvasX, canvasY, canvasW, can
 			if u.placements[i].Locked {
 				return false
 			}
+			u.pushUndoLocked()
 			dims := u.signPageDimsAtLocked(u.placements[i].Page)
 			u.placements[i].X = min(max(px, 0), max(dims.W-pw, 0))
 			u.placements[i].Y = min(max(py, 0), max(dims.H-ph, 0))
@@ -251,6 +254,7 @@ func (u *LiveUI) toggleActivePlacementCrispLocked(session *pluginapi.UISession) 
 			if u.placements[i].Locked {
 				return false
 			}
+			u.pushUndoLocked()
 			u.placements[i].Crisp = !u.placements[i].Crisp
 			u.refreshPlacementAssetLocked(u.placements[i], session)
 			return true
@@ -262,6 +266,7 @@ func (u *LiveUI) toggleActivePlacementCrispLocked(session *pluginapi.UISession) 
 func (u *LiveUI) toggleActivePlacementLockLocked() bool {
 	for i := range u.placements {
 		if u.placements[i].ID == u.activeSignID {
+			u.pushUndoLocked()
 			u.placements[i].Locked = !u.placements[i].Locked
 			return true
 		}
@@ -275,12 +280,19 @@ func (u *LiveUI) rotateActivePlacementLocked(deltaDeg float64, session *pluginap
 			if u.placements[i].Locked {
 				return false
 			}
+			u.pushUndoLocked()
 			u.placements[i].Rotation = math.Mod(u.placements[i].Rotation+deltaDeg+360, 360)
 			if math.Abs(math.Mod(math.Abs(deltaDeg), 180)-90) < 1 {
 				dims := u.signPageDimsAtLocked(u.placements[i].Page)
 				cx := u.placements[i].X + u.placements[i].Width/2
 				cy := u.placements[i].Y + u.placements[i].Height/2
 				u.placements[i].Width, u.placements[i].Height = u.placements[i].Height, u.placements[i].Width
+				if dims.W > 0 && u.placements[i].Width > dims.W {
+					u.placements[i].Width = dims.W
+				}
+				if dims.H > 0 && u.placements[i].Height > dims.H {
+					u.placements[i].Height = dims.H
+				}
 				u.placements[i].X = min(max(cx-u.placements[i].Width/2, 0), max(dims.W-u.placements[i].Width, 0))
 				u.placements[i].Y = min(max(cy-u.placements[i].Height/2, 0), max(dims.H-u.placements[i].Height, 0))
 			}
@@ -297,6 +309,7 @@ func (u *LiveUI) recolorActivePlacementLocked(mode pdfeng.InkColorMode, session 
 			if u.placements[i].Locked {
 				return false
 			}
+			u.pushUndoLocked()
 			u.placements[i].InkMode = mode
 			u.refreshPlacementAssetLocked(u.placements[i], session)
 			return true
@@ -308,8 +321,10 @@ func (u *LiveUI) recolorActivePlacementLocked(mode pdfeng.InkColorMode, session 
 func (u *LiveUI) duplicateActivePlacementLocked(session *pluginapi.UISession) bool {
 	for _, pl := range u.placements {
 		if pl.ID == u.activeSignID {
+			u.pushUndoLocked()
 			dims := u.signPageDimsAtLocked(pl.Page)
-			u.nextSigSeq++
+			u.pushUndoLocked()
+	u.nextSigSeq++
 			clone := pl
 			clone.ID = fmt.Sprintf("sig_%d", u.nextSigSeq)
 			clone.Locked = false
@@ -339,15 +354,18 @@ func (u *LiveUI) applyActivePlacementToAllPagesLocked(session *pluginapi.UISessi
 	if src == nil {
 		return false
 	}
+	u.pushUndoLocked()
 	for p := 1; p <= u.signFile.PageCount; p++ {
 		if p == src.Page {
 			continue
 		}
 		dims := u.signPageDimsAtLocked(p)
-		u.nextSigSeq++
+		u.pushUndoLocked()
+	u.nextSigSeq++
 		clone := *src
 		clone.ID = fmt.Sprintf("sig_%d", u.nextSigSeq)
 		clone.Page = p
+		clone.Locked = false
 		clone.Width = min(clone.Width, dims.W)
 		clone.Height = min(clone.Height, dims.H)
 		clone.X = min(max(clone.X, 0), max(dims.W-clone.Width, 0))
@@ -368,11 +386,75 @@ func (u *LiveUI) deleteActivePlacementLocked(session *pluginapi.UISession) bool 
 	if idx < 0 || u.placements[idx].Locked {
 		return false
 	}
+	u.pushUndoLocked()
 	removed := u.placements[idx]
 	u.placements = append(u.placements[:idx], u.placements[idx+1:]...)
 	u.activeSignID = ""
 	u.releasePlacementVisualLocked(removed.ID, session)
 	return true
+}
+
+func (u *LiveUI) setActivePlacementOpacityLocked(opacity float64) bool {
+	if math.IsNaN(opacity) || math.IsInf(opacity, 0) {
+		return false
+	}
+	if opacity < 0.10 {
+		opacity = 0.10
+	} else if opacity > 1.00 {
+		opacity = 1.00
+	}
+	for i := range u.placements {
+		if u.placements[i].ID == u.activeSignID {
+			if u.placements[i].Locked {
+				return false
+			}
+			u.pushUndoLocked()
+			u.placements[i].Opacity = opacity
+			return true
+		}
+	}
+	return false
+}
+
+func (u *LiveUI) moveActivePlacementPageLocked(delta int) bool {
+	if u.signFile == nil || u.signFile.PageCount == 0 {
+		return false
+	}
+	for i := range u.placements {
+		if u.placements[i].ID == u.activeSignID {
+			if u.placements[i].Locked {
+				return false
+			}
+			target := u.placements[i].Page + delta
+			if target < 1 || target > u.signFile.PageCount {
+				return false
+			}
+			u.pushUndoLocked()
+			dims := u.signPageDimsAtLocked(target)
+			u.placements[i].Page = target
+			u.placements[i].X = min(max(u.placements[i].X, 0), max(dims.W-u.placements[i].Width, 0))
+			u.placements[i].Y = min(max(u.placements[i].Y, 0), max(dims.H-u.placements[i].Height, 0))
+			u.currentPage = target
+			return true
+		}
+	}
+	return false
+}
+
+func (u *LiveUI) nudgeActivePlacementLocked(dx, dy float64) bool {
+	for i := range u.placements {
+		if u.placements[i].ID == u.activeSignID {
+			if u.placements[i].Locked {
+				return false
+			}
+			u.pushUndoLocked()
+			dims := u.signPageDimsAtLocked(u.placements[i].Page)
+			u.placements[i].X = min(max(u.placements[i].X+dx, 0), max(dims.W-u.placements[i].Width, 0))
+			u.placements[i].Y = min(max(u.placements[i].Y+dy, 0), max(dims.H-u.placements[i].Height, 0))
+			return true
+		}
+	}
+	return false
 }
 
 func (u *LiveUI) startSignExportLocked(outPath string, session *pluginapi.UISession) {
@@ -399,6 +481,7 @@ func (u *LiveUI) startSignExportLocked(outPath string, session *pluginapi.UISess
 	u.signExportProgressMsg = u.t("pdfsign.signing_progress", "Signing PDF...")
 
 	inPath := u.signFile.Path
+	appendAudit := u.signAuditTrail
 	placementsCopy := make([]pdfeng.PlacedSignature, len(u.placements))
 	copy(placementsCopy, u.placements)
 	start := time.Now()
@@ -432,6 +515,22 @@ func (u *LiveUI) startSignExportLocked(outPath string, session *pluginapi.UISess
 			u.mu.Unlock()
 			_ = u.renderAndSend(session)
 		})
+		if err == nil && appendAudit {
+			pagesSet := make(map[int]bool)
+			var pages []int
+			for _, pl := range placementsCopy {
+				if !pagesSet[pl.Page] {
+					pagesSet[pl.Page] = true
+					pages = append(pages, pl.Page)
+				}
+			}
+			err = pdfeng.AppendSigningAuditTrail(ctx, outPath, outPath, pdfeng.AuditTrailRecord{
+				DocumentName:   filepath.Base(inPath),
+				PlacementCount: len(placementsCopy),
+				SignedPages:    pages,
+				SignedAt:       time.Now().UTC(),
+			})
+		}
 
 		u.mu.Lock()
 		if u.signExportGen != gen || (u.sessionCtx != nil && u.sessionCtx.Err() != nil) {
@@ -553,7 +652,7 @@ func parseStrokePoints(raw string) []pdfeng.Point {
 		}
 		x, err1 := strconv.ParseFloat(strings.TrimSpace(xy[0]), 64)
 		y, err2 := strconv.ParseFloat(strings.TrimSpace(xy[1]), 64)
-		if err1 == nil && err2 == nil {
+		if err1 == nil && err2 == nil && !math.IsNaN(x) && !math.IsInf(x, 0) && !math.IsNaN(y) && !math.IsInf(y, 0) {
 			pts = append(pts, pdfeng.Point{X: x, Y: y})
 		}
 	}
@@ -567,7 +666,7 @@ func parseDragCoords(raw string) (float64, float64, bool) {
 	}
 	x, err1 := strconv.ParseFloat(strings.TrimSpace(xy[0]), 64)
 	y, err2 := strconv.ParseFloat(strings.TrimSpace(xy[1]), 64)
-	if err1 != nil || err2 != nil {
+	if err1 != nil || err2 != nil || math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) {
 		return 0, 0, false
 	}
 	return x, y, true
@@ -582,7 +681,9 @@ func parseResizeRect(raw string) (float64, float64, float64, float64, bool) {
 	y, e2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
 	w, e3 := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
 	h, e4 := strconv.ParseFloat(strings.TrimSpace(parts[3]), 64)
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || w <= 0 || h <= 0 {
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || w <= 0 || h <= 0 ||
+		math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) ||
+		math.IsNaN(w) || math.IsInf(w, 0) || math.IsNaN(h) || math.IsInf(h, 0) {
 		return 0, 0, 0, 0, false
 	}
 	return x, y, w, h, true

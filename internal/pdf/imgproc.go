@@ -138,11 +138,11 @@ func RemoveBackground(src image.Image, opts PhotoProcessOptions) *image.NRGBA {
 	dst := image.NewNRGBA(image.Rect(0, 0, cropW, cropH))
 
 	thresh := opts.Threshold
-	if thresh <= 0 {
+	if math.IsNaN(thresh) || math.IsInf(thresh, 0) || thresh <= 0 {
 		thresh = 0.80
 	}
 	contrast := opts.Contrast
-	if contrast < 1.0 {
+	if math.IsNaN(contrast) || math.IsInf(contrast, 0) || contrast < 1.0 {
 		contrast = 1.0
 	}
 

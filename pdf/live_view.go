@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -28,12 +29,25 @@ func (u *LiveUI) buildTreeLocked() pluginapi.UITree {
 	}
 
 	var shortcuts []string
-	if u.studio.open {
-		shortcuts = []string{"Escape", "Cmd+Z", "Ctrl+Z"}
-	} else {
-		shortcuts = []string{"Escape", "ArrowLeft", "ArrowRight", "=", "-", "0"}
+	if !u.studio.open && !u.shortcutsModalOpen && u.vaultDeleteConfirmID == "" {
+		shortcuts = []string{
+			"Escape",
+			"1", "2", "3", "4", "5", "6", "7",
+			"Home", "End", "PageUp", "PageDown", "ArrowLeft", "ArrowRight",
+			"=", "-", "0", "Mod+=", "Mod+-", "Mod+0", "Shift+=",
+			"Mod+Z", "Mod+Shift+Z", "Ctrl+Y",
+			"Mod+Enter", "H", "Shift+/",
+		}
+		if u.activeTab == "split" && u.splitMode == "range" {
+			shortcuts = append(shortcuts, "Space")
+		}
 		if u.activeTab == "sign" && !u.signExporting {
-			shortcuts = append(shortcuts, "Delete", "Backspace", "L", "Cmd+L", "Ctrl+L", "Ctrl+D", "Cmd+D")
+			shortcuts = append(shortcuts,
+				"Delete", "Backspace", "L", "Mod+L", "Mod+D",
+				"[", "]",
+				"ArrowUp", "ArrowDown",
+				"Shift+ArrowLeft", "Shift+ArrowRight", "Shift+ArrowUp", "Shift+ArrowDown",
+			)
 		}
 	}
 
@@ -55,6 +69,10 @@ func (u *LiveUI) buildTreeLocked() pluginapi.UITree {
 	}
 	if u.studio.open {
 		rootChildren = append(rootChildren, u.buildStudioDialogLocked())
+	} else if u.vaultDeleteConfirmID != "" {
+		rootChildren = append(rootChildren, u.buildVaultDeleteDialogLocked())
+	} else if u.shortcutsModalOpen {
+		rootChildren = append(rootChildren, u.buildShortcutsDialogLocked())
 	} else if u.detectModalOpen && len(u.detectCandidates) > 0 {
 		rootChildren = append(rootChildren, u.buildDetectBinaryDialogLocked())
 	}
@@ -63,8 +81,86 @@ func (u *LiveUI) buildTreeLocked() pluginapi.UITree {
 		Fill:      true,
 		Surface:   "ground",
 		Shortcuts: shortcuts,
+		FileDrop:  u.tabFileDropPropsLocked(),
 	}, rootChildren...)
 	return pluginapi.UITree{Rev: max(u.rev, 1), Root: root}
+}
+
+func (u *LiveUI) tabFileDropPropsLocked() *pluginapi.UIFileDropProps {
+	if u.running || u.signExporting || u.studio.open {
+		return nil
+	}
+	switch u.activeTab {
+	case "merge":
+		return &pluginapi.UIFileDropProps{
+			Extensions: []string{"pdf"},
+			Multiple:   true,
+			Hint:       u.t("pdf.drop_pdfs", "Drop PDFs to merge"),
+		}
+	case "split":
+		return &pluginapi.UIFileDropProps{
+			Extensions: []string{"pdf"},
+			Multiple:   false,
+			Hint:       u.t("pdf.drop_pdf", "Drop a PDF to split"),
+		}
+	case "organize":
+		return &pluginapi.UIFileDropProps{
+			Extensions: []string{"pdf"},
+			Multiple:   false,
+			Hint:       u.t("pdf.drop_pdf_organize", "Drop a PDF to organize"),
+		}
+	case "convert":
+		if u.convertSubMode == "office" {
+			return &pluginapi.UIFileDropProps{
+				Extensions: []string{"doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "pages", "numbers", "key", "csv"},
+				Multiple:   true,
+				Hint:       u.t("pdf.drop_office", "Drop Office documents"),
+			}
+		}
+		if u.convertSubMode == "text_ocr" {
+			return &pluginapi.UIFileDropProps{
+				Extensions: []string{"pdf"},
+				Multiple:   false,
+				Hint:       u.t("pdf.drop_pdf_text", "Drop a PDF for text / OCR"),
+			}
+		}
+		return &pluginapi.UIFileDropProps{
+			Extensions: []string{"png", "jpg", "jpeg", "webp", "bmp"},
+			Multiple:   true,
+			Hint:       u.t("pdf.drop_images", "Drop images to convert"),
+		}
+	case "protect":
+		return &pluginapi.UIFileDropProps{
+			Extensions: []string{"pdf"},
+			Multiple:   false,
+			Hint:       u.t("pdf.drop_pdf_protect", "Drop a PDF to protect or clean"),
+		}
+	case "compare":
+		return &pluginapi.UIFileDropProps{
+			Extensions: []string{"pdf"},
+			Multiple:   true,
+			Hint:       u.t("pdf.drop_pdf_compare", "Drop PDFs to compare"),
+		}
+	case "images":
+		return &pluginapi.UIFileDropProps{
+			Extensions: []string{"png", "jpg", "jpeg", "webp", "bmp"},
+			Multiple:   true,
+			Hint:       u.t("pdf.drop_images", "Drop images to convert"),
+		}
+	case "office":
+		return &pluginapi.UIFileDropProps{
+			Extensions: []string{"doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "pages", "numbers", "key", "csv"},
+			Multiple:   true,
+			Hint:       u.t("pdf.drop_office", "Drop Office documents"),
+		}
+	case "sign":
+		return &pluginapi.UIFileDropProps{
+			Extensions: []string{"pdf"},
+			Multiple:   false,
+			Hint:       u.t("pdf.drop_pdf_sign", "Drop a PDF to sign"),
+		}
+	}
+	return nil
 }
 
 func (u *LiveUI) buildTopBarLocked(collapsed, stacked bool) pluginapi.UINode {
@@ -79,8 +175,10 @@ func (u *LiveUI) buildTopBarLocked(collapsed, stacked bool) pluginapi.UINode {
 			Tabs: []pluginapi.SurfaceOption{
 				{Value: "merge", Label: u.t("pdf.tab_merge", "Merge")},
 				{Value: "split", Label: u.t("pdf.tab_split", "Split")},
-				{Value: "images", Label: u.t("pdf.tab_images", "Images")},
-				{Value: "office", Label: u.t("pdf.tab_office", "Office")},
+				{Value: "organize", Label: u.t("pdf.tab_organize", "Organize")},
+				{Value: "convert", Label: u.t("pdf.tab_convert", "Convert")},
+				{Value: "protect", Label: u.t("pdf.tab_protect", "Protect")},
+				{Value: "compare", Label: u.t("pdf.tab_compare", "Compare")},
 				{Value: "sign", Label: u.t("pdf.tab_sign", "Sign")},
 			},
 		}),
@@ -90,24 +188,7 @@ func (u *LiveUI) buildTopBarLocked(collapsed, stacked bool) pluginapi.UINode {
 	rightControls = append(rightControls, u.buildTopBarAddButtonLocked())
 
 	if collapsed {
-		if u.historyOpen {
-		histSections := []pluginapi.UINode{u.buildHistoryPanelLocked()}
-		return liveNode("pdf.right_panel", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-			FillHeight:  true,
-			Gap:         0,
-			Surface:     "paper",
-			BorderSides: [4]int{0, 0, 0, 2},
-		},
-			liveNode("pdf.rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
-				Surface: "paper",
-				Padding: 14,
-				Gap:     12,
-				Grow:    true,
-			}, histSections...),
-		)
-	}
-
-	if u.activeTab == "sign" {
+		if u.activeTab == "sign" {
 			if u.signExporting {
 				rightControls = append(rightControls, liveNode("pdf.sign.cancel_export_top", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:   u.t("pdf.btn_cancel", "Cancel"),
@@ -122,6 +203,7 @@ func (u *LiveUI) buildTopBarLocked(collapsed, stacked bool) pluginapi.UINode {
 					Variant:  "primary",
 					Icon:     "signature",
 					Height:   36,
+					Shortcut: "Mod+S",
 					Disabled: u.signFile == nil || len(u.placements) == 0,
 					PickFile: &pluginapi.UIFilePickerProps{
 						Label:      u.t("pdfsign.btn_finish_export", "Finish & Sign"),
@@ -156,11 +238,29 @@ func (u *LiveUI) buildTopBarLocked(collapsed, stacked bool) pluginapi.UINode {
 	if u.historyOpen {
 		histVariant = "primary"
 	}
-	rightControls = append(rightControls, liveNode("pdf.history_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
-		Label:   fmt.Sprintf("%s (%d)", u.t("pdf.history_tab", "History"), len(u.historyItems)),
-		Variant: histVariant,
-		Height:  36,
-	}))
+	queueVariant := "secondary"
+	if u.queueOpen {
+		queueVariant = "primary"
+	}
+	rightControls = append(rightControls,
+		liveNode("pdf.shortcuts_btn", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:   "?",
+			Variant: "secondary",
+			Width:   36,
+			Height:  36,
+			Tooltip: u.t("pdf.shortcuts_title", "Keyboard Shortcuts") + " (?)",
+		}),
+		liveNode("pdf.queue_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:   fmt.Sprintf("%s (%d)", u.t("pdf.queue_tab", "Queue"), len(u.batchQueue)),
+			Variant: queueVariant,
+			Height:  36,
+		}),
+		liveNode("pdf.history_toggle", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:   fmt.Sprintf("%s (%d)", u.t("pdf.history_tab", "History"), len(u.historyItems)),
+			Variant: histVariant,
+			Height:  36,
+		}),
+	)
 
 	if !stacked {
 		toggleIcon := "collapse-right"
@@ -207,6 +307,7 @@ func (u *LiveUI) buildTopBarAddButtonLocked() pluginapi.UINode {
 			Variant:  "secondary",
 			Icon:     "plus",
 			Height:   36,
+			Shortcut: "Mod+O",
 			Disabled: u.running,
 			PickFile: &pluginapi.UIFilePickerProps{
 				Label:      u.t("pdf.btn_add_pdfs", "Add PDFs..."),
@@ -221,9 +322,98 @@ func (u *LiveUI) buildTopBarAddButtonLocked() pluginapi.UINode {
 			Variant:  "secondary",
 			Icon:     "file-text",
 			Height:   36,
+			Shortcut: "Mod+O",
 			Disabled: u.running,
 			PickFile: &pluginapi.UIFilePickerProps{
 				Label:      u.t("pdf.btn_select_pdf", "Choose PDF..."),
+				Mode:       "open",
+				Extensions: []string{"pdf"},
+			},
+		})
+	case "organize":
+		return liveNode("pdf.organize.pick_top", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    u.t("pdf.btn_select_pdf", "Choose PDF..."),
+			Variant:  "secondary",
+			Icon:     "file-text",
+			Height:   36,
+			Shortcut: "Mod+O",
+			Disabled: u.running,
+			PickFile: &pluginapi.UIFilePickerProps{
+				Label:      u.t("pdf.btn_select_pdf", "Choose PDF..."),
+				Mode:       "open",
+				Extensions: []string{"pdf"},
+			},
+		})
+	case "convert":
+		if u.convertSubMode == "office" {
+			return liveNode("pdf.office.pick", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("pdf.btn_add_office", "Add Documents..."),
+				Variant:  "secondary",
+				Icon:     "office",
+				Height:   36,
+				Shortcut: "Mod+O",
+				Disabled: u.running,
+				PickFile: &pluginapi.UIFilePickerProps{
+					Label:      u.t("pdf.btn_add_office", "Add Documents..."),
+					Mode:       "open",
+					Extensions: []string{"doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "pages", "numbers", "key"},
+					Multiple:   true,
+				},
+			})
+		}
+		if u.convertSubMode == "text_ocr" {
+			return liveNode("pdf.text.pick_top", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("pdf.btn_select_pdf", "Choose PDF..."),
+				Variant:  "secondary",
+				Icon:     "file-text",
+				Height:   36,
+				Shortcut: "Mod+O",
+				Disabled: u.ocrRunning,
+				PickFile: &pluginapi.UIFilePickerProps{
+					Label:      u.t("pdf.btn_select_pdf", "Choose PDF..."),
+					Mode:       "open",
+					Extensions: []string{"pdf"},
+				},
+			})
+		}
+		return liveNode("pdf.images.pick", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    u.t("pdf.btn_add_images", "Add Images..."),
+			Variant:  "secondary",
+			Icon:     "image",
+			Height:   36,
+			Shortcut: "Mod+O",
+			Disabled: u.running,
+			PickFile: &pluginapi.UIFilePickerProps{
+				Label:      u.t("pdf.btn_add_images", "Add Images..."),
+				Mode:       "open",
+				Extensions: []string{"png", "jpg", "jpeg", "webp", "bmp"},
+				Multiple:   true,
+			},
+		})
+	case "protect":
+		return liveNode("pdf.protect.pick_top", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    u.t("pdf.btn_select_pdf", "Choose PDF..."),
+			Variant:  "secondary",
+			Icon:     "file-text",
+			Height:   36,
+			Shortcut: "Mod+O",
+			Disabled: u.running,
+			PickFile: &pluginapi.UIFilePickerProps{
+				Label:      u.t("pdf.btn_select_pdf", "Choose PDF..."),
+				Mode:       "open",
+				Extensions: []string{"pdf"},
+			},
+		})
+	case "compare":
+		return liveNode("pdf.compare.pick_a_top", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:    u.t("pdf.compare_pick_a", "Choose Baseline PDF (A)..."),
+			Variant:  "secondary",
+			Icon:     "file-text",
+			Height:   36,
+			Shortcut: "Mod+O",
+			Disabled: u.compareBusy,
+			PickFile: &pluginapi.UIFilePickerProps{
+				Label:      u.t("pdf.compare_pick_a", "Choose Baseline PDF (A)..."),
 				Mode:       "open",
 				Extensions: []string{"pdf"},
 			},
@@ -234,6 +424,7 @@ func (u *LiveUI) buildTopBarAddButtonLocked() pluginapi.UINode {
 			Variant:  "secondary",
 			Icon:     "image",
 			Height:   36,
+			Shortcut: "Mod+O",
 			Disabled: u.running,
 			PickFile: &pluginapi.UIFilePickerProps{
 				Label:      u.t("pdf.btn_add_images", "Add Images..."),
@@ -248,6 +439,7 @@ func (u *LiveUI) buildTopBarAddButtonLocked() pluginapi.UINode {
 			Variant:  "secondary",
 			Icon:     "office",
 			Height:   36,
+			Shortcut: "Mod+O",
 			Disabled: u.running,
 			PickFile: &pluginapi.UIFilePickerProps{
 				Label:      u.t("pdf.btn_add_office", "Add Documents..."),
@@ -262,6 +454,7 @@ func (u *LiveUI) buildTopBarAddButtonLocked() pluginapi.UINode {
 			Variant:  "secondary",
 			Icon:     "file-text",
 			Height:   36,
+			Shortcut: "Mod+O",
 			Disabled: u.signExporting,
 			PickFile: &pluginapi.UIFilePickerProps{
 				Label:      u.t("pdfsign.btn_open_pdf", "Open PDF..."),
@@ -280,6 +473,7 @@ func (u *LiveUI) buildPrimaryRunButtonLocked() pluginapi.UINode {
 		Icon:     icon,
 		Height:   44,
 		Grow:     true,
+		Shortcut: "Mod+Enter",
 		Disabled: !u.canRunLocked(),
 	})
 }
@@ -293,6 +487,33 @@ func (u *LiveUI) runActionMetaLocked() (label, icon string) {
 			return u.t("pdf.btn_extract", "Extract Pages"), "scissors"
 		}
 		return u.t("pdf.btn_split", "Split PDF"), "scissors"
+	case "organize":
+		return u.t("pdf.btn_organize", "Save Organized PDF"), "file-text"
+	case "convert":
+		if u.convertSubMode == "office" {
+			return u.t("pdf.btn_office", "Convert Documents"), "office"
+		}
+		return u.t("pdf.btn_images", "Convert to PDF"), "image"
+	case "protect":
+		switch u.protectSubMode {
+		case "optimize":
+			return u.t("pdf.btn_optimize", "Optimize & Scrub"), "file-text"
+		case "password":
+			if u.encMode == "unlock" {
+				return u.t("pdf.btn_unlock", "Unlock PDF"), "file-text"
+			}
+			return u.t("pdf.btn_protect", "Encrypt PDF"), "file-text"
+		case "watermark":
+			if u.wmMode == "bates" {
+				return u.t("pdf.btn_bates", "Apply Bates"), "file-text"
+			}
+			return u.t("pdf.btn_watermark", "Apply Watermark"), "file-text"
+		case "redact":
+			return u.t("pdf.btn_redact", "Apply Redaction"), "file-text"
+		case "forms":
+			return u.t("pdf.btn_flatten", "Save / Flatten PDF"), "file-text"
+		}
+		return u.t("pdf.btn_run", "Run"), "file-text"
 	case "images":
 		return u.t("pdf.btn_images", "Convert to PDF"), "image"
 	case "office":
@@ -305,24 +526,7 @@ func (u *LiveUI) runActionMetaLocked() (label, icon string) {
 func (u *LiveUI) buildRightPanelLocked(collapsed bool) pluginapi.UINode {
 	if collapsed {
 		ic := "file-text"
-		if u.historyOpen {
-		histSections := []pluginapi.UINode{u.buildHistoryPanelLocked()}
-		return liveNode("pdf.right_panel", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-			FillHeight:  true,
-			Gap:         0,
-			Surface:     "paper",
-			BorderSides: [4]int{0, 0, 0, 2},
-		},
-			liveNode("pdf.rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
-				Surface: "paper",
-				Padding: 14,
-				Gap:     12,
-				Grow:    true,
-			}, histSections...),
-		)
-	}
-
-	if u.activeTab == "sign" {
+		if u.activeTab == "sign" {
 			ic = "signature"
 		}
 		return liveNode("pdf.rail_collapsed", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
@@ -370,6 +574,23 @@ func (u *LiveUI) buildRightPanelLocked(collapsed bool) pluginapi.UINode {
 	// Active background job progress is visible across all tabs (including Sign).
 	if banner := u.buildStatusBannerLocked(); banner != nil {
 		sections = append(sections, *banner)
+	}
+
+	if u.queueOpen {
+		qSections := u.buildBatchQueuePanelLocked()
+		return liveNode("pdf.right_panel", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+			FillHeight:  true,
+			Gap:         0,
+			Surface:     "paper",
+			BorderSides: [4]int{0, 0, 0, 2},
+		},
+			liveNode("pdf.rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
+				Surface: "paper",
+				Padding: 14,
+				Gap:     12,
+				Grow:    true,
+			}, qSections...),
+		)
 	}
 
 	if u.historyOpen {
@@ -420,23 +641,6 @@ func (u *LiveUI) buildRightPanelLocked(collapsed bool) pluginapi.UINode {
 }
 
 func (u *LiveUI) buildRailFooterLocked() pluginapi.UINode {
-	if u.historyOpen {
-		histSections := []pluginapi.UINode{u.buildHistoryPanelLocked()}
-		return liveNode("pdf.right_panel", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
-			FillHeight:  true,
-			Gap:         0,
-			Surface:     "paper",
-			BorderSides: [4]int{0, 0, 0, 2},
-		},
-			liveNode("pdf.rail.scroll", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
-				Surface: "paper",
-				Padding: 14,
-				Gap:     12,
-				Grow:    true,
-			}, histSections...),
-		)
-	}
-
 	if u.activeTab == "sign" {
 		return u.buildSignFooterLocked()
 	}
@@ -723,6 +927,8 @@ func (u *LiveUI) mapPDFErrorLocked(err error) string {
 		return u.t("pdf.canceled", "Operation canceled.")
 	case errors.Is(err, pdfeng.ErrPasswordRequired):
 		return u.t("pdf.err_password", "This PDF is password-protected and cannot be opened.")
+	case errors.Is(err, os.ErrPermission):
+		return u.t("pdf.err_permission", "Permission denied accessing the file or output folder. Check folder permissions and try again.")
 	case errors.Is(err, pdfeng.ErrMissingOfficeEngine), errors.Is(err, pdfeng.ErrMissingSoffice):
 		return u.t("pdf.office_engine_missing", "No Office conversion engine found. Install LibreOffice, Microsoft Office (Windows), or Apple Pages/Numbers/Keynote (macOS).")
 	case errors.Is(err, pdfeng.ErrAutomationDenied):
@@ -733,7 +939,160 @@ func (u *LiveUI) mapPDFErrorLocked(err error) string {
 		return u.t("pdf.err_empty_input", "Select at least one valid input file.")
 	case errors.Is(err, pdfeng.ErrMissingOutput):
 		return u.t("pdf.err_output_dir", "Choose a valid output folder first.")
+	case errors.Is(err, pdfeng.ErrNoBookmarks):
+		return u.t("pdf.err_no_bookmarks", "This PDF has no top-level bookmarks to split on.")
+	case errors.Is(err, pdfeng.ErrMissingTesseract):
+		return u.t("pdf.err_missing_tesseract", "Tesseract OCR not found. Install tesseract or set its path in Tool Settings.")
+	case errors.Is(err, pdfeng.ErrInvalidPassword):
+		return u.t("pdf.err_invalid_password", "Enter a non-empty password.")
+	case errors.Is(err, pdfeng.ErrNoFormFields):
+		return u.t("pdf.err_no_form_fields", "This PDF has no interactive form fields.")
 	default:
 		return safeUIText(pluginapi.RedactString(err.Error()), 512)
 	}
+}
+
+func (u *LiveUI) buildShortcutsDialogLocked() pluginapi.UINode {
+	shortcutRow := func(id, keys, desc string) pluginapi.UINode {
+		return liveNode(id, pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			Gap:     10,
+			Align:   "center",
+			Padding: 4,
+		},
+			liveNode(id+".keycap", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+				Surface:     "ground",
+				Padding:     4,
+				BorderSides: [4]int{1, 1, 1, 1},
+				BorderToken: "quiet",
+			},
+				liveNode(id+".key", pluginapi.UINodeText, pluginapi.UITextProps{
+					Text:        keys,
+					FontSize:    12,
+					FontWeight:  700,
+					TabularNums: true,
+				}),
+			),
+			liveNode(id+".desc", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:     desc,
+				FontSize: 13,
+				Grow:     true,
+			}),
+		)
+	}
+
+	leftCol := liveNode("pdf.shortcuts_col_left", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+		Gap:  6,
+		Grow: true,
+	},
+		liveNode("pdf.shortcuts_nav_hdr", pluginapi.UINodeText, pluginapi.UITextProps{
+			Text:       u.t("pdf.shortcuts_nav_hdr", "Navigation & Tabs"),
+			FontSize:   13,
+			FontWeight: 700,
+		}),
+		shortcutRow("pdf.sc_tabs", "1 - 7", "Switch between Merge, Split, Organize, Convert, Protect, Compare, Sign"),
+		shortcutRow("pdf.sc_open", "Mod+O", "Add files or open PDF"),
+		shortcutRow("pdf.sc_run", "Mod+Enter", "Run active action"),
+		shortcutRow("pdf.sc_pages", "Home / End / PgUp / PgDn", "Jump to first, last, previous, or next page"),
+		shortcutRow("pdf.sc_hist", "H", "Toggle History / Queue rail"),
+		shortcutRow("pdf.sc_help", "?", "Show or hide this shortcuts dialog"),
+	)
+
+	rightCol := liveNode("pdf.shortcuts_col_right", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+		Gap:  6,
+		Grow: true,
+	},
+		liveNode("pdf.shortcuts_edit_hdr", pluginapi.UINodeText, pluginapi.UITextProps{
+			Text:       u.t("pdf.shortcuts_edit_hdr", "Editing & Preview"),
+			FontSize:   13,
+			FontWeight: 700,
+		}),
+		shortcutRow("pdf.sc_undo", "Mod+Z / Mod+Shift+Z", "Undo or redo last change"),
+		shortcutRow("pdf.sc_zoom", "Mod+= / Mod+- / Mod+0", "Zoom in, zoom out, or Fit to width"),
+		shortcutRow("pdf.sc_space", "Space", "Add current page range in Split mode"),
+		liveNode("pdf.shortcuts_sign_hdr", pluginapi.UINodeText, pluginapi.UITextProps{
+			Text:       u.t("pdf.shortcuts_sign_hdr", "Signature Canvas"),
+			FontSize:   13,
+			FontWeight: 700,
+		}),
+		shortcutRow("pdf.sc_nudge", "Arrows / Shift+Arrows", "Nudge signature 1pt or 10pt"),
+		shortcutRow("pdf.sc_rot", "[ / ]", "Rotate selected signature -15 / +15 deg"),
+		shortcutRow("pdf.sc_lock", "L", "Toggle aspect ratio lock"),
+		shortcutRow("pdf.sc_dup", "Mod+D / Del", "Duplicate or delete selected signature"),
+		shortcutRow("pdf.sc_save", "Mod+S", "Sign and save PDF"),
+	)
+
+	body := liveNode("pdf.shortcuts_body", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+		Gap: 14,
+	},
+		liveNode("pdf.shortcuts_desc", pluginapi.UINodeText, pluginapi.UITextProps{
+			Text:     u.t("pdf.shortcuts_desc", "Quick keys for navigation, queue editing, preview zoom, and signature placement."),
+			Variant:  "muted",
+			FontSize: 13,
+		}),
+		liveNode("pdf.shortcuts_cols", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			Gap:   16,
+			Align: "start",
+			Wrap:  true,
+		}, leftCol, rightCol),
+		liveNode("pdf.shortcuts_footer", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			Justify: "end",
+		},
+			liveNode("pdf.shortcuts_close", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:   u.t("pdf.shortcuts_close", "Close"),
+				Variant: "primary",
+				Height:  38,
+			}),
+		),
+	)
+
+	return liveNode("pdf.shortcuts_dlg", pluginapi.UINodeDialog, pluginapi.UIDialogProps{
+		Title:         u.t("pdf.shortcuts_title", "Keyboard Shortcuts"),
+		Open:          true,
+		Blocking:      true,
+		CloseOnEscape: true,
+		Width:         640,
+		MaxWidth:      700,
+		BorderWidth:   4,
+		Shadow:        [2]int{8, 8},
+		Padding:       20,
+		Shortcuts:     []string{"Escape"},
+	}, body)
+}
+
+func (u *LiveUI) buildVaultDeleteDialogLocked() pluginapi.UINode {
+	body := liveNode("pdf.sign.vault_del_body", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+		Gap: 14,
+	},
+		liveNode("pdf.sign.vault_del_desc", pluginapi.UINodeText, pluginapi.UITextProps{
+			Text:     u.t("pdf.vault_del_desc", "This removes the signature from your local vault. Placed signatures on the current PDF are kept."),
+			FontSize: 13,
+		}),
+		liveNode("pdf.sign.vault_del_actions", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			Gap:     8,
+			Justify: "end",
+		},
+			liveNode("pdf.sign.vault_del_cancel", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:   u.t("pdf.vault_del_cancel", "Cancel"),
+				Variant: "secondary",
+				Height:  38,
+			}),
+			liveNode("pdf.sign.vault_del_confirm", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:   u.t("pdf.vault_del_confirm", "Delete Signature"),
+				Variant: "danger",
+				Height:  38,
+			}),
+		),
+	)
+	return liveNode("pdf.sign.vault_del_dlg", pluginapi.UINodeDialog, pluginapi.UIDialogProps{
+		Title:         u.t("pdf.vault_del_title", "Delete Saved Signature?"),
+		Open:          true,
+		Blocking:      true,
+		CloseOnEscape: true,
+		Width:         420,
+		MaxWidth:      480,
+		BorderWidth:   4,
+		Shadow:        [2]int{8, 8},
+		Padding:       20,
+		Shortcuts:     []string{"Escape"},
+	}, body)
 }

@@ -69,11 +69,14 @@ func appendChunkedSpacers(out []pluginapi.UINode, prefix string, totalH, width, 
 }
 
 func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
+	if u.activeTab == "compare" {
+		return u.buildComparePreviewLocked()
+	}
 	if len(u.previewPages) == 0 {
 		if u.activeTab == "sign" {
 			return u.buildSignEmptyLocked()
 		}
-		if u.activeTab == "office" && len(u.officeFiles) > 0 {
+		if (u.activeTab == "office" || (u.activeTab == "convert" && u.convertSubMode == "office")) && len(u.officeFiles) > 0 {
 			return u.buildOfficePreviewLedgerLocked()
 		}
 		return u.buildEmptyPreviewLocked()
@@ -137,18 +140,32 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 		if assetRef == "" {
 			loadingText := u.t("pdf.rendering_page", "Rendering page...")
 			isFailed := pg.Kind == "image"
+			errDetail := ""
 			if !isFailed {
 				for ek, emsg := range u.previewRenderErr {
 					if ek.docGen == u.docGen && ek.sourcePath == pg.SourcePath && ek.pageNum == pg.PDFPage && emsg != "" {
 						isFailed = true
+						errDetail = emsg
 						break
 					}
 				}
 			}
 			if isFailed {
 				loadingText = u.t("pdf.preview_render_failed", "Page preview failed to render")
+				if errDetail != "" {
+					loadingText = safeUIText(loadingText+": "+errDetail, 256)
+				}
 			}
 			if isFailed {
+				var errActions []pluginapi.UINode
+				if pg.Kind == "pdf" {
+					errActions = append(errActions, liveNode(fmt.Sprintf("pdf.retry_page_%d", pg.GlobalPage), pluginapi.UINodeButton, pluginapi.UIButtonProps{
+						Label:   u.t("pdf.btn_retry", "Retry"),
+						Variant: "secondary",
+						Icon:    "refresh-cw",
+						Height:  36,
+					}))
+				}
 				canvasChildren = append(canvasChildren, liveNode(fmt.Sprintf("page_loading_%d", pg.GlobalPage), pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 					Width:       pw,
 					Height:      ph,
@@ -156,7 +173,7 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 					Align:       "center",
 					NoFillWidth: true,
 				},
-					statusBox(fmt.Sprintf("page_err_%d", pg.GlobalPage), "danger", u.t("pdf.status_error", "ERROR"), loadingText),
+					statusBox(fmt.Sprintf("page_err_%d", pg.GlobalPage), "danger", u.t("pdf.status_error", "ERROR"), loadingText, errActions...),
 				))
 			} else {
 				canvasChildren = append(canvasChildren, liveNode(fmt.Sprintf("page_loading_%d", pg.GlobalPage), pluginapi.UINodeColumn, pluginapi.UIContainerProps{
@@ -264,29 +281,40 @@ func (u *LiveUI) buildPreviewPaneLocked() pluginapi.UINode {
 	pageNodes = appendChunkedSpacers(pageNodes, "page_spacer_below", belowH, belowW, pageGap)
 
 	scrollY := min(max(u.targetScrollY, 0), maxScrollTargetY)
+	scrollX := min(max(u.targetScrollX, 0), maxScrollTargetY)
 	viewportNode := liveNode("pdf.viewport", pluginapi.UINodeScroll, pluginapi.UIContainerProps{
-		Fill:        true,
-		Grow:        true,
-		Padding:     24,
-		Gap:         pageGap,
-		Align:       "center",
-		Justify:     "center",
-		Surface:     "ground",
-		ScrollBoth:  true,
-		TrackScroll: true,
-		Clickable:   u.activeTab == "sign",
+		Fill:           true,
+		Grow:           true,
+		Padding:        24,
+		Gap:            pageGap,
+		Align:          "center",
+		Justify:        "center",
+		Surface:        "ground",
+		ScrollBoth:     true,
+		TrackScroll:    true,
+		PanOnDrag:      true,
+		ZoomWithCursor: true,
+		Clickable:      u.activeTab == "sign",
 		ScrollTarget: &pluginapi.UIScrollTarget{
+			X:      scrollX,
+			HasX:   u.scrollHasX,
 			Y:      scrollY,
 			Seq:    u.scrollSeq,
 			Smooth: u.scrollSmooth && u.scrollSeq > 1,
 		},
 	}, pageNodes...)
 
-	stageChildren := make([]pluginapi.UINode, 0, 3)
+	stageChildren := make([]pluginapi.UINode, 0, 4)
 	if u.previewEngineErr != nil && u.activeTab != "images" {
 		stageChildren = append(stageChildren, u.buildPDFiumBannerLocked())
 	}
-	stageChildren = append(stageChildren, viewportNode, u.buildStageFooterBarLocked(includedMap))
+	stageChildren = append(stageChildren, viewportNode)
+	if u.railCollapsed || u.historyOpen {
+		if strip := u.buildCollapsedStatusStripLocked(); strip != nil {
+			stageChildren = append(stageChildren, *strip)
+		}
+	}
+	stageChildren = append(stageChildren, u.buildStageFooterBarLocked(includedMap))
 
 	return liveNode("pdf.stage_col", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 		Fill:    true,
@@ -316,13 +344,18 @@ func (u *LiveUI) buildStageFooterBarLocked(includedMap map[int]bool) pluginapi.U
 			Disabled: u.currentPage <= 1,
 			Tooltip:  u.t("pdf.page_prev", "Previous Page") + " (←)",
 		}),
+		liveNode("pdf.page_jump_input", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
+			Value:       u.pageJumpInput,
+			Placeholder: fmt.Sprintf("%d", u.currentPage),
+			Width:       52,
+		}),
 		liveNode("pdf.page_readout", pluginapi.UINodeText, pluginapi.UITextProps{
-			Text:        fmt.Sprintf("%d / %d", u.currentPage, totalPages),
+			Text:        fmt.Sprintf("/ %d", totalPages),
 			FontSize:    12,
 			FontWeight:  600,
 			SingleLine:  true,
 			TabularNums: true,
-			PaddingH:    6,
+			PaddingH:    4,
 		}),
 		liveNode("pdf.page_next", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:    u.t("pdf.page_next", "Next Page"),
@@ -361,6 +394,21 @@ func (u *LiveUI) buildStageFooterBarLocked(includedMap map[int]bool) pluginapi.U
 			Variant: "ghost",
 			Height:  36,
 			Tooltip: u.t("pdf.zoom_fit", "Fit") + " (0)",
+		}),
+		liveNode("pdf.zoom_100", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:   "100%",
+			Variant: "ghost",
+			Height:  36,
+		}),
+		liveNode("pdf.zoom_150", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:   "150%",
+			Variant: "ghost",
+			Height:  36,
+		}),
+		liveNode("pdf.zoom_200", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+			Label:   "200%",
+			Variant: "ghost",
+			Height:  36,
 		}),
 		liveNode("pdf.zoom_in", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 			Label:    u.t("pdf.zoom_in", "Zoom In"),
@@ -447,6 +495,13 @@ func (u *LiveUI) buildPDFiumBannerLocked() pluginapi.UINode {
 				Disabled: u.pdfiumDownloading,
 				Tooltip:  safeUIText(u.pdfiumDownloadErr, 256),
 			}),
+			liveNode("download_pdfium_cancel", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("pdf.btn_cancel", "Cancel"),
+				Variant:  "danger",
+				Icon:     "close",
+				Height:   36,
+				Disabled: !u.pdfiumDownloading,
+			}),
 			liveNode("open_settings", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 				Label:      u.t("pdf.btn_open_settings", "Open App Settings"),
 				Variant:    "secondary",
@@ -462,6 +517,23 @@ func (u *LiveUI) buildPDFiumBannerLocked() pluginapi.UINode {
 			}),
 		),
 	)
+}
+
+func (u *LiveUI) buildCollapsedStatusStripLocked() *pluginapi.UINode {
+	if u.probing {
+		n := liveNode("pdf.stage.probing", pluginapi.UINodeProgress, pluginapi.UIProgressProps{
+			Done:  0,
+			Total: 0,
+			Label: u.t("pdf.loading_files", "Inspecting files..."),
+		})
+		return &n
+	}
+	if u.activeTab == "sign" {
+		if sb := u.buildSignExportBannerLocked(); sb != nil {
+			return sb
+		}
+	}
+	return u.buildStatusBannerLocked()
 }
 
 func (u *LiveUI) buildEmptyPreviewLocked() pluginapi.UINode {
@@ -485,6 +557,46 @@ func (u *LiveUI) buildEmptyPreviewLocked() pluginapi.UINode {
 		icon = "scissors"
 		pickID = "pdf.split.empty_pick"
 		exts = []string{"pdf"}
+	case "organize":
+		title = u.t("pdf.organize_choose", "Choose PDF to Organize...")
+		desc = u.t("pdf.organize_hint", "Load a PDF to reorder, rotate, duplicate, delete, or insert blank pages.")
+		btnLabel = u.t("pdf.btn_select_pdf", "Choose PDF...")
+		icon = "file-text"
+		pickID = "pdf.organize.empty_pick"
+		exts = []string{"pdf"}
+	case "protect":
+		title = u.t("pdf.protect_choose_pdf", "Choose Target PDF...")
+		desc = u.t("pdf.protect_empty_desc", "Optimize, encrypt, watermark, redact, or flatten PDF documents.")
+		btnLabel = u.t("pdf.btn_select_pdf", "Choose PDF...")
+		icon = "file-text"
+		pickID = "pdf.protect.empty_pick"
+		exts = []string{"pdf"}
+	case "convert":
+		switch u.convertSubMode {
+		case "office":
+			title = u.t("pdf.empty_office_title", "Convert Office Documents")
+			desc = u.t("pdf.empty_office_desc", "Add Word, Excel, PowerPoint, iWork, or OpenDocument files to convert locally to PDF.")
+			btnLabel = u.t("pdf.btn_add_office", "Add Documents...")
+			icon = "office"
+			pickID = "pdf.office.empty_pick"
+			exts = []string{"doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "pages", "numbers", "key"}
+			multi = true
+		case "text_ocr":
+			title = u.t("pdf.text_choose_pdf", "Choose PDF for Text / OCR...")
+			desc = u.t("pdf.text_empty_desc", "Search embedded text, extract pages to .txt, or run offline Tesseract OCR.")
+			btnLabel = u.t("pdf.btn_select_pdf", "Choose PDF...")
+			icon = "file-text"
+			pickID = "pdf.text.empty_pick"
+			exts = []string{"pdf"}
+		default:
+			title = u.t("pdf.empty_images_title", "Convert Images to PDF")
+			desc = u.t("pdf.empty_images_desc", "Add PNG, JPEG, WebP, or BMP images to preview and arrange them into a PDF.")
+			btnLabel = u.t("pdf.btn_add_images", "Add Images...")
+			icon = "image"
+			pickID = "pdf.images.empty_pick"
+			exts = []string{"png", "jpg", "jpeg", "webp", "bmp"}
+			multi = true
+		}
 	case "images":
 		title = u.t("pdf.empty_images_title", "Convert Images to PDF")
 		desc = u.t("pdf.empty_images_desc", "Add PNG, JPEG, WebP, or BMP images to preview and arrange them into a PDF.")
@@ -519,6 +631,7 @@ func (u *LiveUI) buildEmptyPreviewLocked() pluginapi.UINode {
 			Width:       u.responsiveEmptyWidthLocked(),
 			BorderWidth: 3,
 			Shadow:      [2]int{5, 5},
+			FileDrop:    u.tabFileDropPropsLocked(),
 			PickFile: &pluginapi.UIFilePickerProps{
 				Label:      btnLabel,
 				Mode:       "open",
@@ -537,7 +650,13 @@ func (u *LiveUI) buildOfficePreviewLedgerLocked() pluginapi.UINode {
 			FontSize: 12,
 		}),
 	}
-	for i, it := range u.officeFiles {
+	start := u.officeListPage * fileListPageSize
+	if start >= len(u.officeFiles) {
+		start = 0
+	}
+	end := min(start+fileListPageSize, len(u.officeFiles))
+	for i := start; i < end; i++ {
+		it := u.officeFiles[i]
 		rows = append(rows, liveNode(fmt.Sprintf("pdf.office.card.%d", i), pluginapi.UINodeRow, pluginapi.UIContainerProps{
 			PaddingV:    10,
 			PaddingH:    12,

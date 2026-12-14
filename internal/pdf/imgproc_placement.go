@@ -42,7 +42,9 @@ func RenderPlacementImage(src image.Image, opts PlacementRenderOptions) *image.N
 	cropX, cropY, cropW, cropH := clampCropRect(opts.Crop, srcW, srcH)
 
 	opacity := opts.Opacity
-	if opacity < 0 {
+	if math.IsNaN(opacity) || math.IsInf(opacity, 0) {
+		opacity = 1.0
+	} else if opacity < 0 {
 		opacity = 0
 	} else if opacity > 1.0 {
 		opacity = 1.0
@@ -97,7 +99,11 @@ func RenderPlacementImage(src image.Image, opts PlacementRenderOptions) *image.N
 		}
 	}
 
-	rot := math.Mod(opts.RotationDeg, 360)
+	rotDeg := opts.RotationDeg
+	if math.IsNaN(rotDeg) || math.IsInf(rotDeg, 0) {
+		rotDeg = 0
+	}
+	rot := math.Mod(rotDeg, 360)
 	if rot < 0 {
 		rot += 360
 	}
@@ -216,18 +222,7 @@ func RecolorSignature(src image.Image, mode InkColorMode) *image.NRGBA {
 		return dst
 	}
 
-	var tintR, tintG, tintB uint8
-	knownTint := true
-	switch mode {
-	case InkBlack:
-		tintR, tintG, tintB = 20, 20, 20
-	case InkBlue:
-		tintR, tintG, tintB = 20, 50, 180
-	case InkRed:
-		tintR, tintG, tintB = 190, 25, 25
-	default:
-		knownTint = false
-	}
+	tintR, tintG, tintB, knownTint := inkRGBForRemoveBG(mode)
 
 	if knownTint {
 		switch s := src.(type) {

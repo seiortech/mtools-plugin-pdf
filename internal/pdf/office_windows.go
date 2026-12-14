@@ -156,6 +156,18 @@ func convertWithMSOffice(ctx context.Context, inAbs, outPDF string) error {
 	cmd := exec.CommandContext(ctx, exePath, "--internal-msoffice-convert", "-in", inAbs, "-out", outPDF, "-ext", ext)
 	prepareCommand(cmd)
 	cmd.Env = restrictedSubprocessEnv()
+	// Keep stdin open so closing it on cancel lets the helper run Quit() gracefully before WaitDelay kills it.
+	stdinPipe, pipeErr := cmd.StdinPipe()
+	if pipeErr == nil {
+		origCancel := cmd.Cancel
+		cmd.Cancel = func() error {
+			_ = stdinPipe.Close()
+			if origCancel != nil {
+				return origCancel()
+			}
+			return nil
+		}
+	}
 	var out boundedOutputBuffer
 	out.limit = 64 * 1024
 	cmd.Stdout = &out
@@ -198,7 +210,15 @@ func RunMSOfficeHelper(args []string) int {
 		fmt.Fprintf(os.Stderr, "unsupported format %s\n", e)
 		return 1
 	}
-	if err := runMSOfficeCOMDirect(context.Background(), *inAbs, *outPDF, e, appName, nil); err != nil {
+	helperCtx, helperCancel := context.WithCancel(context.Background())
+	defer helperCancel()
+	// Watch stdin EOF so parent cancellation triggers graceful COM Quit() before taskkill.
+	go func() {
+		var buf [1]byte
+		_, _ = os.Stdin.Read(buf[:])
+		helperCancel()
+	}()
+	if err := runMSOfficeCOMDirect(helperCtx, *inAbs, *outPDF, e, appName, nil); err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
 	}
@@ -207,13 +227,13 @@ func RunMSOfficeHelper(args []string) int {
 
 func runMSOfficeCOMDirect(ctx context.Context, inAbs, outPDF, ext, appName string, log *slog.Logger) error {
 	restoreEnv := withMSOfficeUserProfileEnv(log)
-	defer restoreEnv()
 	if log != nil {
 		log.Debug("starting Microsoft Office COM conversion", "app", appName, "file", filepath.Base(inAbs))
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
+		defer restoreEnv()
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		defer func() {

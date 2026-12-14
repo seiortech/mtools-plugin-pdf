@@ -45,7 +45,7 @@ func (r *FallbackRenderer) PageCount(ctx context.Context, pdfPath string) (int, 
 	defer f.Close()
 	n, err := api.PageCount(ctx, f, model.NewStatelessConfiguration())
 	if err != nil && isPDFPasswordErr(err) {
-		return 0, fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+		return 0, fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
 	}
 	return n, err
 }
@@ -60,7 +60,7 @@ func (r *FallbackRenderer) AllPageDimensions(ctx context.Context, pdfPath string
 	boxes, err := api.Boxes(ctx, f, nil, model.NewStatelessConfiguration())
 	if err != nil {
 		if isPDFPasswordErr(err) {
-			return nil, fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+			return nil, fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
 		}
 		return nil, fmt.Errorf("read pdf dimensions %s: %w", filepath.Base(pdfPath), err)
 	}
@@ -109,9 +109,14 @@ func (r *FallbackRenderer) RenderPage(ctx context.Context, pdfPath string, pageN
 		scale = 1.0
 	}
 
+	dimChecked := false
+	var dimErrCached error
 	if pdftoppmPath, err := FindPdftoppmPath(); err == nil {
 		var wPt, hPt float64
-		if w, h, dimErr := r.PageDimensions(ctx, pdfPath, pageNum); dimErr == nil {
+		w, h, dimErr := r.PageDimensions(ctx, pdfPath, pageNum)
+		dimChecked = true
+		dimErrCached = dimErr
+		if dimErr == nil {
 			wPt, hPt = w, h
 		}
 		effScale := computeAdaptiveRenderScale(scale, wPt, hPt, defaultRenderMaxDimPx, defaultRenderMaxPixels)
@@ -154,6 +159,12 @@ func (r *FallbackRenderer) RenderPage(ctx context.Context, pdfPath string, pageN
 		}
 	}
 
+	if dimChecked {
+		if dimErrCached != nil {
+			return nil, dimErrCached
+		}
+		return nil, ErrNoPreviewEngine
+	}
 	if _, _, err := r.PageDimensions(ctx, pdfPath, pageNum); err != nil {
 		return nil, err
 	}

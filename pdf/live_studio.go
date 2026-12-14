@@ -2,12 +2,14 @@ package pdf
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	pdfeng "github.com/seiortech/mtools-plugin-pdf/internal/pdf"
@@ -31,14 +33,19 @@ type studioState struct {
 	eraser          bool
 	penWidth        float64
 	strokes         []pdfeng.Stroke
+	redoStrokes     []pdfeng.Stroke
+	sigName         string
 	drawCanvas      *image.NRGBA
 	drawSeq         int
 	drawPreviewRef  string
 	drawPreviewFile string
+	canvasW         int
+	canvasH         int
 
 	photoPath        string
 	rawPhoto         image.Image
 	photoThumb       image.Image
+	photoLoading     bool
 	threshold        float64
 	contrast         float64
 	photoInk         pdfeng.InkColorMode
@@ -70,6 +77,8 @@ func (u *LiveUI) closeStudioLocked(session *pluginapi.UISession) {
 	}
 	u.studio.photoGen++
 	u.studio.strokes = nil
+	u.studio.redoStrokes = nil
+	u.studio.sigName = ""
 	u.studio.rawPhoto = nil
 	u.studio.photoThumb = nil
 	u.studio.photoResult = nil
@@ -114,15 +123,28 @@ func (u *LiveUI) handleStudioClickLocked(nodeID string, session *pluginapi.UISes
 		return true
 	case "pdf.studio.undo":
 		if len(u.studio.strokes) > 0 {
+			last := u.studio.strokes[len(u.studio.strokes)-1]
 			u.studio.strokes = u.studio.strokes[:len(u.studio.strokes)-1]
+			u.studio.redoStrokes = append(u.studio.redoStrokes, last)
+			u.studio.drawCanvas = nil
+			u.refreshDrawPreviewLocked(session)
+			return true
+		}
+		return false
+	case "pdf.studio.redo":
+		if len(u.studio.redoStrokes) > 0 {
+			last := u.studio.redoStrokes[len(u.studio.redoStrokes)-1]
+			u.studio.redoStrokes = u.studio.redoStrokes[:len(u.studio.redoStrokes)-1]
+			u.studio.strokes = append(u.studio.strokes, last)
 			u.studio.drawCanvas = nil
 			u.refreshDrawPreviewLocked(session)
 			return true
 		}
 		return false
 	case "pdf.studio.clear":
-		if len(u.studio.strokes) > 0 {
+		if len(u.studio.strokes) > 0 || len(u.studio.redoStrokes) > 0 {
 			u.studio.strokes = nil
+			u.studio.redoStrokes = nil
 			u.studio.drawCanvas = nil
 			u.refreshDrawPreviewLocked(session)
 			return true
@@ -140,6 +162,10 @@ func (u *LiveUI) handleStudioClickLocked(nodeID string, session *pluginapi.UISes
 		u.studio.photoInk = pdfeng.InkBlue
 		u.recomputePhotoPreviewLocked(session)
 		return true
+	case "pdf.studio.photo_ink_red":
+		u.studio.photoInk = pdfeng.InkRed
+		u.recomputePhotoPreviewLocked(session)
+		return true
 	case "pdf.studio.photo_crisp":
 		u.studio.photoCrisp = !u.studio.photoCrisp
 		u.recomputePhotoPreviewLocked(session)
@@ -148,6 +174,8 @@ func (u *LiveUI) handleStudioClickLocked(nodeID string, session *pluginapi.UISes
 		return u.commitStudioLocked(true, false, session)
 	case "pdf.studio.place_sig":
 		return u.commitStudioLocked(false, true, session)
+	case "pdf.studio.save_and_place":
+		return u.commitStudioLocked(true, true, session)
 	}
 	return false
 }
@@ -193,6 +221,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		u.studio.photoDebounce = nil
 	}
 	u.studio.photoGen++
+	u.studio.photoLoading = true
 	gen := u.studio.photoGen
 	sCtx := u.sessionCtx
 	log := u.loggerLocked(session).With("component", "studio")
@@ -202,6 +231,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		cfgFile, err := os.Open(photoPath)
 		if err != nil {
 			u.mu.Lock()
+			u.studio.photoLoading = false
 			u.loggerLocked(session).Warn("studio photo open failed", "file", filepath.Base(photoPath), "err", pluginapi.RedactString(err.Error()))
 			if u.studio.photoGen == gen && (sCtx == nil || sCtx.Err() == nil) {
 				u.signErrMsg = u.t("pdfsign.err_open_image", "Could not open the selected image file.")
@@ -214,6 +244,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		_ = cfgFile.Close()
 		if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 			u.mu.Lock()
+			u.studio.photoLoading = false
 			u.loggerLocked(session).Warn("studio photo decode config failed", "file", filepath.Base(photoPath))
 			if u.studio.photoGen == gen && (sCtx == nil || sCtx.Err() == nil) {
 				u.signErrMsg = u.t("pdfsign.err_unsupported_image", "Unsupported or corrupted image file.")
@@ -224,6 +255,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		}
 		if int64(cfg.Width)*int64(cfg.Height) > maxStudioDecodePixels {
 			u.mu.Lock()
+			u.studio.photoLoading = false
 			u.loggerLocked(session).Warn("studio photo exceeds max pixels", "file", filepath.Base(photoPath))
 			if u.studio.photoGen == gen && (sCtx == nil || sCtx.Err() == nil) {
 				u.signErrMsg = u.t("pdfsign.err_image_too_large", "Image is too large (exceeds 64 megapixels).")
@@ -235,6 +267,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		f, err := os.Open(photoPath)
 		if err != nil {
 			u.mu.Lock()
+			u.studio.photoLoading = false
 			if u.studio.photoGen == gen && (sCtx == nil || sCtx.Err() == nil) {
 				u.signErrMsg = u.t("pdfsign.err_open_image", "Could not open the selected image file.")
 			}
@@ -246,6 +279,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		_ = f.Close()
 		if decErr != nil || img == nil {
 			u.mu.Lock()
+			u.studio.photoLoading = false
 			u.loggerLocked(session).Warn("studio photo decode failed", "file", filepath.Base(photoPath))
 			if u.studio.photoGen == gen && (sCtx == nil || sCtx.Err() == nil) {
 				u.signErrMsg = u.t("pdfsign.err_unsupported_image", "Unsupported or corrupted image file.")
@@ -259,6 +293,7 @@ func (u *LiveUI) loadStudioPhotoAsyncLocked(photoPath string, session *pluginapi
 		thumb := pdfeng.DownscaleToMaxDim(bounded, 1024)
 
 		u.mu.Lock()
+		u.studio.photoLoading = false
 		if u.studio.photoGen != gen || !u.studio.open || (sCtx != nil && sCtx.Err() != nil) {
 			u.mu.Unlock()
 			return
@@ -319,10 +354,17 @@ func (u *LiveUI) schedulePhotoPreviewLocked(session *pluginapi.UISession) {
 		u.studio.photoDebounce.Stop()
 	}
 	u.studio.photoGen++
+	u.studio.photoLoading = true
 	gen := u.studio.photoGen
 	sCtx := u.sessionCtx
 	u.studio.photoDebounce = time.AfterFunc(40*time.Millisecond, func() {
+		u.mu.Lock()
+		if u.closed || (u.sessionCtx != nil && u.sessionCtx.Err() != nil) {
+			u.mu.Unlock()
+			return
+		}
 		u.workerWG.Add(1)
+		u.mu.Unlock()
 		defer u.workerWG.Done()
 		u.runPhotoPreviewWorker(gen, sCtx, session)
 	})
@@ -465,9 +507,13 @@ func (u *LiveUI) commitStudioLocked(saveToVault, placeOnPage bool, session *plug
 			return true
 		}
 		b := img.Bounds()
-		item, err := u.vault.Save("", kind, b.Dx(), b.Dy(), pngBytes)
+		item, err := u.vault.Save(strings.TrimSpace(u.studio.sigName), kind, b.Dx(), b.Dy(), pngBytes)
 		if err != nil {
-			u.signErrMsg = u.t("pdfsign.vault_limit_reached", "Vault limit reached (max 10 signatures).")
+			if errors.Is(err, pdfeng.ErrVaultFull) {
+				u.signErrMsg = u.t("pdfsign.vault_limit_reached", "Vault limit reached (max 10 signatures).")
+			} else {
+				u.signErrMsg = fmt.Sprintf(u.t("pdfsign.vault_save_failed", "Failed to save signature: %s"), pluginapi.RedactString(err.Error()))
+			}
 			return true
 		}
 		sourceID = item.ID

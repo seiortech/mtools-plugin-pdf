@@ -170,6 +170,13 @@
           "required": true
         },
         {
+          "id": "sign_use_source_dir",
+          "kind": "toggle",
+          "label": "Default signed PDFs to source folder",
+          "description": "When enabled, Sign exports default to the input PDF's folder instead of Default Output Folder.",
+          "default": "false"
+        },
+        {
           "id": "office_engine",
           "kind": "select",
           "label": "Office conversion engine",
@@ -208,6 +215,14 @@
             "label": "Download pdfium.wasm",
             "description": "Download pdfium.wasm into your Shared Tools folder."
           }
+        },
+        {
+          "id": "tesseract_path",
+          "kind": "file",
+          "label": "Tesseract OCR executable path (optional)",
+          "description": "Custom tesseract binary path for offline scanned-PDF OCR. Leave empty to auto-detect on PATH.",
+          "placeholder": "",
+          "default": ""
         }
       ]
     }

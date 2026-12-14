@@ -51,14 +51,28 @@ func (u *LiveUI) isAssetVisibleLocked(key pageAssetKey) bool {
 	return false
 }
 
+func fileStatFingerprint(pdfPath string) (int64, int64) {
+	if pdfPath == "" {
+		return 0, 0
+	}
+	if fi, err := os.Stat(pdfPath); err == nil && !fi.IsDir() {
+		return fi.ModTime().UnixNano(), fi.Size()
+	}
+	return 0, 0
+}
+
 func (u *LiveUI) triggerVisiblePageRendersLocked(session *pluginapi.UISession) {
 	if len(u.previewPages) == 0 {
 		return
 	}
 	scale := pdfeng.QuantizeRenderScale(u.effectiveZoomLocked())
-	start := max(u.currentPage-2, 1)
-	end := min(u.currentPage+2, len(u.previewPages))
-	for p := start; p <= end; p++ {
+	total := len(u.previewPages)
+	offsets := []int{0, -1, 1, -2, 2, -3, 3, -4, 4}
+	for _, off := range offsets {
+		p := u.currentPage + off
+		if p < 1 || p > total {
+			continue
+		}
 		pg := u.previewPages[p-1]
 		if pg.Kind == "pdf" {
 			u.requestPageRenderLocked(pg.SourcePath, pg.PDFPage, scale, session)
@@ -71,11 +85,14 @@ func (u *LiveUI) requestPageRenderLocked(pdfPath string, pdfPage int, scale floa
 		return
 	}
 	scale1000 := int(math.Round(scale * 1000))
+	mtime, fsize := fileStatFingerprint(pdfPath)
 	key := pageAssetKey{
-		sourcePath: pdfPath,
-		docGen:     u.docGen,
-		pageNum:    pdfPage,
-		scale1000:  scale1000,
+		sourcePath:      pdfPath,
+		docGen:          u.docGen,
+		pageNum:         pdfPage,
+		scale1000:       scale1000,
+		modTimeUnixNano: mtime,
+		fileSize:        fsize,
 	}
 	if _, ok := u.pageAssets[key]; ok {
 		if elem, hasElem := u.pageAssetElems[key]; hasElem {
@@ -273,11 +290,14 @@ func (u *LiveUI) pageAssetRefLocked(pg previewPage) string {
 		return pg.ImageAsset
 	}
 	scale := pdfeng.QuantizeRenderScale(u.effectiveZoomLocked())
+	mtime, fsize := fileStatFingerprint(pg.SourcePath)
 	exactKey := pageAssetKey{
-		sourcePath: pg.SourcePath,
-		docGen:     u.docGen,
-		pageNum:    pg.PDFPage,
-		scale1000:  int(math.Round(scale * 1000)),
+		sourcePath:      pg.SourcePath,
+		docGen:          u.docGen,
+		pageNum:         pg.PDFPage,
+		scale1000:       int(math.Round(scale * 1000)),
+		modTimeUnixNano: mtime,
+		fileSize:        fsize,
 	}
 	if ref, ok := u.pageAssets[exactKey]; ok {
 		return ref
@@ -286,7 +306,8 @@ func (u *LiveUI) pageAssetRefLocked(pg previewPage) string {
 	bestRef := ""
 	target := int(math.Round(scale * 1000))
 	for k, ref := range u.pageAssets {
-		if k.docGen != u.docGen || k.sourcePath != pg.SourcePath || k.pageNum != pg.PDFPage {
+		if k.docGen != u.docGen || k.sourcePath != pg.SourcePath || k.pageNum != pg.PDFPage ||
+			k.modTimeUnixNano != mtime || k.fileSize != fsize {
 			continue
 		}
 		d := math.Abs(float64(k.scale1000 - target))

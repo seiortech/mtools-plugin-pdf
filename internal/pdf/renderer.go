@@ -173,14 +173,28 @@ func (c *pageLRU[V]) get(pdfPath string, pageNum int, scale float64) (V, bool) {
 }
 
 func (c *pageLRU[V]) getNearest(pdfPath string, pageNum int) (V, bool) {
+	// Include current file mtime/size so in-place PDF edits invalidate stale nearest entries.
+	refKey := MakePageCacheKey(pdfPath, pageNum, 1.0)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	var bestElem *pageLRUEntry[V]
+	bestDiff := math.MaxFloat64
 	for elem := c.evictList.Front(); elem != nil; elem = elem.Next() {
 		entry := elem.Value.(*pageLRUEntry[V])
-		if entry.key.PDFPath == pdfPath && entry.key.PageNum == pageNum {
-			return entry.val, true
+		if entry.key.PDFPath == pdfPath &&
+			entry.key.PageNum == pageNum &&
+			entry.key.ModTimeUnixNano == refKey.ModTimeUnixNano &&
+			entry.key.FileSize == refKey.FileSize {
+			diff := math.Abs(float64(entry.key.Scale1000)/1000.0 - 1.0)
+			if bestElem == nil || diff < bestDiff {
+				bestElem = elem.Value.(*pageLRUEntry[V])
+				bestDiff = diff
+			}
 		}
+	}
+	if bestElem != nil {
+		return bestElem.val, true
 	}
 	var zero V
 	return zero, false

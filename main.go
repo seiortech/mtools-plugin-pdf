@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,14 @@ func resolveSofficePath(settings map[string]string) (string, error) {
 	return pdf.FindSofficePath(path)
 }
 
+func expandHomeSlice(paths []string) []string {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = pdf.ExpandHome(p)
+	}
+	return out
+}
+
 func (s *pdfServer) Inspect(ctx context.Context, p pluginapi.InspectParams) (pluginapi.InspectResult, error) {
 	log := pluginapi.LoggerFromContext(ctx).With("component", "runner")
 	res := pluginapi.InspectResult{
@@ -47,7 +56,7 @@ func (s *pdfServer) Inspect(ctx context.Context, p pluginapi.InspectParams) (plu
 	// Inspect page counts for files
 	for _, fieldID := range []string{"split_file", "extract_file", "sign_file"} {
 		if files, ok := p.Inputs[fieldID]; ok && len(files) > 0 && strings.TrimSpace(files[0]) != "" {
-			if count, err := pdf.GetPageCount(ctx, files[0]); err == nil {
+			if count, err := pdf.GetPageCount(ctx, pdf.ExpandHome(files[0])); err == nil {
 				res.Fields[fieldID] = pluginapi.InspectFieldUpdate{
 					Info: fmt.Sprintf("%d pages", count),
 				}
@@ -119,7 +128,7 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 
 	switch p.Action {
 	case "merge":
-		inFiles := p.Inputs["files"]
+		inFiles := expandHomeSlice(p.Inputs["files"])
 		if len(inFiles) == 0 {
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
@@ -158,7 +167,7 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 		if len(inFiles) == 0 || strings.TrimSpace(inFiles[0]) == "" {
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
-		inFile := inFiles[0]
+		inFile := pdf.ExpandHome(inFiles[0])
 		outDir := pdf.ExpandHome(p.Settings["output_dir"])
 		if len(p.Inputs["output_dir"]) > 0 && strings.TrimSpace(p.Inputs["output_dir"][0]) != "" {
 			outDir = pdf.ExpandHome(p.Inputs["output_dir"][0])
@@ -205,7 +214,7 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 		if len(inFiles) == 0 || strings.TrimSpace(inFiles[0]) == "" {
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
-		inFile := inFiles[0]
+		inFile := pdf.ExpandHome(inFiles[0])
 		outFiles := p.Inputs["output_file"]
 		if len(outFiles) == 0 || strings.TrimSpace(outFiles[0]) == "" {
 			return pluginapi.RunResult{}, pdf.ErrMissingOutput
@@ -251,7 +260,7 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 		}, nil
 
 	case "images":
-		imgFiles := p.Inputs["image_files"]
+		imgFiles := expandHomeSlice(p.Inputs["image_files"])
 		if len(imgFiles) == 0 {
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
@@ -289,7 +298,7 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 		rawOffice := p.Inputs["office_file"]
 		officeFiles := make([]string, 0, len(rawOffice))
 		for _, f := range rawOffice {
-			if t := strings.TrimSpace(f); t != "" {
+			if t := pdf.ExpandHome(f); t != "" {
 				officeFiles = append(officeFiles, t)
 			}
 		}
@@ -352,7 +361,7 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 		if len(inFiles) == 0 || strings.TrimSpace(inFiles[0]) == "" {
 			return pluginapi.RunResult{}, pdf.ErrEmptyInput
 		}
-		inFile := inFiles[0]
+		inFile := pdf.ExpandHome(inFiles[0])
 		outFiles := p.Inputs["output_file"]
 		if len(outFiles) == 0 || strings.TrimSpace(outFiles[0]) == "" {
 			return pluginapi.RunResult{}, pdf.ErrMissingOutput
@@ -378,23 +387,30 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 			if len(rawList) > maxRPCSignPlacements {
 				return pluginapi.RunResult{}, fmt.Errorf("too many placements (%d > %d)", len(rawList), maxRPCSignPlacements)
 			}
+			decodedCache := make(map[[32]byte]image.Image, len(rawList))
 			for i, r := range rawList {
 				var img image.Image
 				if r.Base64PNG != "" {
 					if len(r.Base64PNG) > maxRPCSignPNGBase64Bytes {
 						return pluginapi.RunResult{}, fmt.Errorf("placement %d PNG payload too large", i)
 					}
-					data, err := base64.StdEncoding.DecodeString(r.Base64PNG)
-					if err != nil {
-						return pluginapi.RunResult{}, fmt.Errorf("placement %d invalid base64 PNG: %w", i, err)
-					}
-					cfg, err := png.DecodeConfig(bytes.NewReader(data))
-					if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxRPCSignPixels {
-						return pluginapi.RunResult{}, fmt.Errorf("placement %d invalid or oversized PNG", i)
-					}
-					img, err = png.Decode(bytes.NewReader(data))
-					if err != nil {
-						return pluginapi.RunResult{}, fmt.Errorf("placement %d decode PNG: %w", i, err)
+					key := sha256.Sum256([]byte(r.Base64PNG))
+					if cached, ok := decodedCache[key]; ok {
+						img = cached
+					} else {
+						data, err := base64.StdEncoding.DecodeString(r.Base64PNG)
+						if err != nil {
+							return pluginapi.RunResult{}, fmt.Errorf("placement %d invalid base64 PNG: %w", i, err)
+						}
+						cfg, err := png.DecodeConfig(bytes.NewReader(data))
+						if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxRPCSignPixels {
+							return pluginapi.RunResult{}, fmt.Errorf("placement %d invalid or oversized PNG", i)
+						}
+						img, err = png.Decode(bytes.NewReader(data))
+						if err != nil {
+							return pluginapi.RunResult{}, fmt.Errorf("placement %d decode PNG: %w", i, err)
+						}
+						decodedCache[key] = img
 					}
 				}
 				placements = append(placements, pdf.PlacedSignature{
@@ -481,6 +497,156 @@ func (s *pdfServer) Run(ctx context.Context, p pluginapi.RunParams, emit func(pl
 			Summary: "Installed pdfium.wasm successfully.",
 		}, nil
 
+	case "optimize", "protect", "unlock", "watermark", "bates", "flatten":
+		inFiles := p.Inputs["file"]
+		if len(inFiles) == 0 || strings.TrimSpace(inFiles[0]) == "" {
+			return pluginapi.RunResult{}, pdf.ErrEmptyInput
+		}
+		inFile := pdf.ExpandHome(inFiles[0])
+		outFiles := p.Inputs["output_file"]
+		if len(outFiles) == 0 || strings.TrimSpace(outFiles[0]) == "" {
+			return pluginapi.RunResult{}, pdf.ErrMissingOutput
+		}
+		outFile := pdf.ExpandHome(outFiles[0])
+
+		firstInput := func(k string) string {
+			if vs := p.Inputs[k]; len(vs) > 0 {
+				return strings.TrimSpace(vs[0])
+			}
+			return ""
+		}
+		boolInput := func(k string, def bool) bool {
+			v := strings.ToLower(firstInput(k))
+			if v == "" {
+				return def
+			}
+			return v == "true" || v == "1" || v == "yes"
+		}
+
+		switch p.Action {
+		case "optimize":
+			rep, err := pdf.OptimizeAndScrub(ctx, inFile, outFile, pdf.OptimizeOptions{
+				ScrubMetadata:    boolInput("scrub_metadata", true),
+				ScrubAnnotations: boolInput("scrub_annotations", false),
+				ScrubAttachments: boolInput("scrub_attachments", false),
+				ScrubBookmarks:   boolInput("scrub_bookmarks", false),
+			})
+			if err != nil {
+				return pluginapi.RunResult{}, err
+			}
+			return pluginapi.RunResult{
+				JobID:   p.JobID,
+				Outputs: []string{outFile},
+				Summary: fmt.Sprintf("Optimized %s (%d -> %d bytes, %.1f%% saved).", filepath.Base(outFile), rep.BeforeBytes, rep.AfterBytes, rep.SavedPercent),
+			}, nil
+
+		case "protect":
+			if err := pdf.ProtectPDF(ctx, inFile, outFile, pdf.ProtectOptions{
+				UserPassword:  firstInput("user_password"),
+				OwnerPassword: firstInput("owner_password"),
+				AllowPrint:    boolInput("allow_print", true),
+				AllowModify:   boolInput("allow_modify", false),
+				AllowExtract:  boolInput("allow_extract", false),
+			}); err != nil {
+				return pluginapi.RunResult{}, err
+			}
+			return pluginapi.RunResult{
+				JobID:   p.JobID,
+				Outputs: []string{outFile},
+				Summary: fmt.Sprintf("Protected %s with AES-256 encryption.", filepath.Base(outFile)),
+			}, nil
+
+		case "unlock":
+			if err := pdf.UnlockPDF(ctx, inFile, outFile, firstInput("password")); err != nil {
+				return pluginapi.RunResult{}, err
+			}
+			return pluginapi.RunResult{
+				JobID:   p.JobID,
+				Outputs: []string{outFile},
+				Summary: fmt.Sprintf("Unlocked %s.", filepath.Base(outFile)),
+			}, nil
+
+		case "watermark":
+			op, _ := strconv.ParseFloat(firstInput("opacity"), 64)
+			rot, _ := strconv.ParseFloat(firstInput("rotation"), 64)
+			sc, _ := strconv.ParseFloat(firstInput("scale"), 64)
+			pts, _ := strconv.Atoi(firstInput("font_size"))
+			if err := pdf.ApplyWatermark(ctx, inFile, outFile, pdf.WatermarkOptions{
+				Text:      firstInput("text"),
+				ImagePath: pdf.ExpandHome(firstInput("image_path")),
+				Position:  firstInput("position"),
+				ColorHex:  firstInput("color"),
+				Opacity:   op,
+				Rotation:  rot,
+				Scale:     sc,
+				FontSize:  pts,
+				OnTop:     boolInput("on_top", true),
+			}); err != nil {
+				return pluginapi.RunResult{}, err
+			}
+			return pluginapi.RunResult{
+				JobID:   p.JobID,
+				Outputs: []string{outFile},
+				Summary: fmt.Sprintf("Applied watermark to %s.", filepath.Base(outFile)),
+			}, nil
+
+		case "bates":
+			startNum, _ := strconv.Atoi(firstInput("start_num"))
+			digits, _ := strconv.Atoi(firstInput("digits"))
+			pts, _ := strconv.Atoi(firstInput("font_size"))
+			if err := pdf.ApplyBatesNumbering(ctx, inFile, outFile, pdf.BatesOptions{
+				Prefix:   firstInput("prefix"),
+				Suffix:   firstInput("suffix"),
+				Position: firstInput("position"),
+				ColorHex: firstInput("color"),
+				StartNum: startNum,
+				Digits:   digits,
+				FontSize: pts,
+			}); err != nil {
+				return pluginapi.RunResult{}, err
+			}
+			return pluginapi.RunResult{
+				JobID:   p.JobID,
+				Outputs: []string{outFile},
+				Summary: fmt.Sprintf("Applied Bates numbering to %s.", filepath.Base(outFile)),
+			}, nil
+
+		case "flatten":
+			if err := pdf.FlattenPDF(ctx, inFile, outFile, nil, 0); err != nil {
+				return pluginapi.RunResult{}, err
+			}
+			return pluginapi.RunResult{
+				JobID:   p.JobID,
+				Outputs: []string{outFile},
+				Summary: fmt.Sprintf("Flattened %s.", filepath.Base(outFile)),
+			}, nil
+		}
+		return pluginapi.RunResult{}, pdf.ErrUnknownAction
+
+	case "verify_signatures":
+		inFiles := p.Inputs["file"]
+		if len(inFiles) == 0 || strings.TrimSpace(inFiles[0]) == "" {
+			return pluginapi.RunResult{}, pdf.ErrEmptyInput
+		}
+		resList, err := pdf.VerifyPDFSignatures(ctx, pdf.ExpandHome(inFiles[0]))
+		if err != nil {
+			return pluginapi.RunResult{}, err
+		}
+		summary := "No embedded digital signatures found."
+		if len(resList) > 0 {
+			validCount := 0
+			for _, item := range resList {
+				if item.Valid {
+					validCount++
+				}
+			}
+			summary = fmt.Sprintf("Verified %d signature(s): %d valid.", len(resList), validCount)
+		}
+		return pluginapi.RunResult{
+			JobID:   p.JobID,
+			Summary: summary,
+		}, nil
+
 	default:
 		return pluginapi.RunResult{}, pdf.ErrUnknownAction
 	}
@@ -506,7 +672,7 @@ func runMain() int {
 
 // pluginVersion is the plugin version matching manifest.json; release builds
 // may inject it via -ldflags "-X main.pluginVersion=<X.Y.Z>".
-var pluginVersion = "0.2.2"
+var pluginVersion = "0.3.0"
 
 func main() {
 	os.Exit(runMain())

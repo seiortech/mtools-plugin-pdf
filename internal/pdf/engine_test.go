@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/seiortech/mtools-sdk/bindiscover"
 )
 
 // Recovered from e605af4: exercise actual PDFs, not mocked engine results.
@@ -124,13 +126,18 @@ func TestEmptyInputGuards(t *testing.T) {
 func TestFindSofficePath(t *testing.T) {
 	origLookPath := lookPath
 	origStat := statSoffice
+	origDiscover := discoverSoffice
 	defer func() {
 		lookPath = origLookPath
 		statSoffice = origStat
+		discoverSoffice = origDiscover
 	}()
 
 	statSoffice = func(name string) (os.FileInfo, error) {
 		return nil, os.ErrNotExist
+	}
+	discoverSoffice = func(ctx context.Context, customPath, sharedToolsDir, dataDir string, probeVersion bool) []bindiscover.Candidate {
+		return nil
 	}
 	lookPath = func(file string) (string, error) {
 		if file == "soffice" {

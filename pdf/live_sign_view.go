@@ -64,6 +64,16 @@ func (u *LiveUI) buildSignPageOverlaysLocked(pg previewPage, z float64, pw, ph i
 		w := min(max(int(math.Round(pl.Width*z)), 24), 8192)
 		h := min(max(int(math.Round(pl.Height*z)), 16), 8192)
 		aspect := min(max(pl.Width/max(pl.Height, 1), 0.01), 100.0)
+		if pl.Image != nil {
+			if b := pl.Image.Bounds(); b.Dx() > 0 && b.Dy() > 0 {
+				nat := float64(b.Dx()) / float64(b.Dy())
+				rot := math.Mod(math.Abs(pl.Rotation), 180)
+				if math.Abs(rot-90) < 1 && nat > 0 {
+					nat = 1.0 / nat
+				}
+				aspect = min(max(nat, 0.01), 100.0)
+			}
+		}
 		imgRef := u.placedAssets[pl.ID]
 
 		var dragChildren []pluginapi.UINode
@@ -229,6 +239,8 @@ func (u *LiveUI) buildSignInspectorSectionsLocked() []pluginapi.UINode {
 	}
 
 	sections = append(sections, u.buildVaultSectionLocked())
+	sections = append(sections, dividerNode("pdf.sign.div_pro"))
+	sections = append(sections, u.buildSignProSectionLocked()...)
 	if insp := u.buildActiveInspectorLocked(); insp != nil {
 		sections = append(sections, dividerNode("pdf.sign.div_insp"), *insp)
 	}
@@ -253,6 +265,7 @@ func (u *LiveUI) buildSignFooterLocked() pluginapi.UINode {
 			Icon:     "signature",
 			Height:   44,
 			Grow:     true,
+			Shortcut: "Mod+S",
 			Disabled: u.signFile == nil || len(u.placements) == 0,
 			PickFile: &pluginapi.UIFilePickerProps{
 				Label:      u.t("pdfsign.btn_finish_export", "Finish & Sign"),
@@ -423,6 +436,16 @@ func (u *LiveUI) buildVaultSectionLocked() pluginapi.UINode {
 					DragW:       130,
 					DragH:       52,
 				}),
+				liveNode("pdf.sign.vault_rename_"+tok, pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:    u.t("pdfsign.rename", "Rename"),
+					Icon:     "edit",
+					IconOnly: true,
+					Variant:  "ghost",
+					Width:    36,
+					Height:   36,
+					Disabled: u.signExporting,
+					Tooltip:  u.t("pdfsign.rename", "Rename"),
+				}),
 				liveNode("pdf.sign.vault_del_"+tok, pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:    u.t("pdfsign.delete", "Delete"),
 					Icon:     "close",
@@ -434,6 +457,29 @@ func (u *LiveUI) buildVaultSectionLocked() pluginapi.UINode {
 					Tooltip:  u.t("pdfsign.delete", "Delete"),
 				}),
 			))
+			if u.vaultRenameID == it.ID {
+				cardChildren = append(cardChildren, liveNode("pdf.sign.vault_rename_row_"+tok, pluginapi.UINodeRow, pluginapi.UIContainerProps{
+					Gap:   6,
+					Align: "center",
+				},
+					liveNode("pdf.sign.vault_rename_input", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
+						Placeholder: u.t("pdfsign.sig_name_ph", "e.g., Full Name, Initials"),
+						Value:       u.vaultRenameInput,
+						Grow:        true,
+					}),
+					liveNode("pdf.sign.vault_rename_save", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+						Label:    u.t("pdfsign.btn_save_rename", "Save"),
+						Variant:  "primary",
+						Height:   36,
+						Disabled: u.signExporting,
+					}),
+					liveNode("pdf.sign.vault_rename_cancel", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+						Label:   u.t("pdf.vault_del_cancel", "Cancel"),
+						Variant: "secondary",
+						Height:  36,
+					}),
+				))
+			}
 
 			sectionChildren = append(sectionChildren, liveNode("pdf.sign.vault_card_"+tok, pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 				Padding:     8,
@@ -489,6 +535,42 @@ func (u *LiveUI) buildActiveInspectorLocked() *pluginapi.UINode {
 			FontSize:    12,
 			TabularNums: true,
 		}),
+		liveNode("pdf.sign.insp_opacity", pluginapi.UINodeSlider, pluginapi.UISliderProps{
+			Label:       u.t("pdfsign.opacity", "Opacity"),
+			Min:         0.10,
+			Max:         1.00,
+			Step:        0.05,
+			Value:       active.Opacity,
+			ValueScale:  100,
+			ValueSuffix: "%",
+			Disabled:    active.Locked || u.signExporting,
+		}),
+		liveNode("pdf.sign.insp_page_row", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			Gap:   6,
+			Align: "center",
+		},
+			liveNode("pdf.sign.insp_page_prev", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("pdfsign.prev_page", "Prev Page"),
+				Icon:     "chevron-left",
+				Variant:  "secondary",
+				Height:   36,
+				Disabled: active.Locked || u.signExporting || active.Page <= 1,
+			}),
+			liveNode("pdf.sign.insp_page_lbl", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:        fmt.Sprintf(u.t("pdfsign.page_num", "Page %d"), active.Page),
+				FontSize:    12,
+				Variant:     "muted",
+				TabularNums: true,
+				Grow:        true,
+			}),
+			liveNode("pdf.sign.insp_page_next", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("pdfsign.next_page", "Next Page"),
+				Icon:     "chevron-right",
+				Variant:  "secondary",
+				Height:   36,
+				Disabled: active.Locked || u.signExporting || u.signFile == nil || active.Page >= u.signFile.PageCount,
+			}),
+		),
 		liveNode("pdf.sign.insp_ink_row", pluginapi.UINodeRow, pluginapi.UIContainerProps{
 			Gap:  6,
 			Wrap: true,

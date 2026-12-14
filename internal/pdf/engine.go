@@ -29,12 +29,17 @@ var (
 	ErrConversionFailed = errors.New("office conversion failed")
 	ErrUnknownAction    = errors.New("unknown action")
 	ErrUnsupportedTool  = errors.New("unsupported tool")
+	ErrNoBookmarks      = errors.New("pdf has no bookmarks")
+	ErrMissingTesseract = errors.New("tesseract ocr engine not found")
+	ErrInvalidPassword  = errors.New("invalid password configuration")
+	ErrNoFormFields     = errors.New("pdf has no form fields")
 )
 
 // For test overriding
 var (
-	lookPath    = exec.LookPath
-	statSoffice = os.Stat
+	lookPath        = exec.LookPath
+	statSoffice     = os.Stat
+	discoverSoffice = DiscoverSoffice
 )
 
 // ExpandHome expands a leading ~, ~/ or ~\ to the user's home directory.
@@ -74,6 +79,10 @@ func isPDFPasswordErr(err error) bool {
 	if errors.Is(err, pdfcpu.ErrWrongPassword) {
 		return true
 	}
+	var pe *os.PathError
+	if errors.As(err, &pe) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		return false
+	}
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "encrypted") || strings.Contains(lower, "password")
 }
@@ -98,7 +107,7 @@ func MergePDFs(ctx context.Context, inFiles []string, outFile string) error {
 	err := api.MergeCreateFile(ctx, cleanIn, outFile, false, model.NewStatelessConfiguration())
 	if err != nil {
 		if isPDFPasswordErr(err) {
-			return fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+			return fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
 		}
 		log.Error("merge failed", "files", len(cleanIn), "err", pluginapi.RedactString(err.Error()))
 		return err
@@ -172,15 +181,23 @@ func SplitPDF(ctx context.Context, inFile string, outDir string, span int) ([]st
 
 	if err := api.SplitFile(ctx, inFile, staging, span, model.NewStatelessConfiguration()); err != nil {
 		if isPDFPasswordErr(err) {
-			return nil, fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+			return nil, fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
 		}
 		log.Error("split failed", "file", filepath.Base(inFile), "err", pluginapi.RedactString(err.Error()))
 		return nil, err
 	}
+	outputs, err := publishStagingPDFs(ctx, staging, outDir)
+	if err != nil {
+		return nil, err
+	}
+	log.Debug("split completed", "file", filepath.Base(inFile), "chunks", len(outputs), "duration_ms", time.Since(start).Milliseconds())
+	return outputs, nil
+}
+
+func publishStagingPDFs(ctx context.Context, staging, outDir string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
 	entries, err := os.ReadDir(staging)
 	if err != nil {
 		return nil, err
@@ -196,8 +213,9 @@ func SplitPDF(ctx context.Context, inFile string, outDir string, span int) ([]st
 	})
 
 	outputs := make([]string, 0, len(names))
+	createdOutputs := make([]string, 0, len(names))
 	cleanupPublished := func() {
-		for _, p := range outputs {
+		for _, p := range createdOutputs {
 			_ = os.Remove(p)
 		}
 	}
@@ -208,14 +226,238 @@ func SplitPDF(ctx context.Context, inFile string, outDir string, span int) ([]st
 		}
 		src := filepath.Join(staging, name)
 		dst := filepath.Join(outDir, name)
+		_, statErr := os.Stat(dst)
+		existed := statErr == nil
 		if err := replaceFileAtomic(src, dst); err != nil {
 			cleanupPublished()
 			return nil, fmt.Errorf("publish split output %s: %w", name, err)
 		}
 		outputs = append(outputs, dst)
+		if !existed {
+			createdOutputs = append(createdOutputs, dst)
+		}
 	}
-	log.Debug("split completed", "file", filepath.Base(inFile), "chunks", len(outputs), "duration_ms", time.Since(start).Milliseconds())
 	return outputs, nil
+}
+
+// SplitPDFByBookmarks splits a PDF at each top-level bookmark start page (> 1).
+func SplitPDFByBookmarks(ctx context.Context, inFile, outDir string) ([]string, error) {
+	if strings.TrimSpace(inFile) == "" {
+		return nil, ErrEmptyInput
+	}
+	if strings.TrimSpace(outDir) == "" {
+		return nil, ErrMissingOutput
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(inFile)
+	if err != nil {
+		return nil, err
+	}
+	conf := model.NewStatelessConfiguration()
+	bms, err := api.Bookmarks(ctx, f, conf)
+	_ = f.Close()
+	if err != nil {
+		if isPDFPasswordErr(err) {
+			return nil, fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
+		}
+		return nil, err
+	}
+	seen := make(map[int]bool)
+	var pageNrs []int
+	for _, bm := range bms {
+		if bm.PageFrom > 1 && !seen[bm.PageFrom] {
+			seen[bm.PageFrom] = true
+			pageNrs = append(pageNrs, bm.PageFrom)
+		}
+	}
+	sort.Ints(pageNrs)
+	if len(pageNrs) == 0 {
+		return nil, ErrNoBookmarks
+	}
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return nil, fmt.Errorf("create destination directory: %w", err)
+	}
+	staging, err := os.MkdirTemp(outDir, ".mtools-splitbm-*")
+	if err != nil {
+		return nil, fmt.Errorf("create staging directory: %w", err)
+	}
+	defer os.RemoveAll(staging)
+
+	if err := api.SplitByPageNrFile(ctx, inFile, staging, pageNrs, conf); err != nil {
+		if isPDFPasswordErr(err) {
+			return nil, fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
+		}
+		return nil, err
+	}
+	return publishStagingPDFs(ctx, staging, outDir)
+}
+
+// SplitPDFByMaxSizeMB splits a PDF into sequential chunks not exceeding maxMB (at least 1 page per chunk).
+func SplitPDFByMaxSizeMB(ctx context.Context, inFile, outDir string, maxMB float64) ([]string, error) {
+	if strings.TrimSpace(inFile) == "" {
+		return nil, ErrEmptyInput
+	}
+	if strings.TrimSpace(outDir) == "" {
+		return nil, ErrMissingOutput
+	}
+	if maxMB <= 0 {
+		return nil, fmt.Errorf("%w: maxMB must be > 0", ErrInvalidRange)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	totalPages, err := GetPageCount(ctx, inFile)
+	if err != nil {
+		return nil, err
+	}
+	if totalPages <= 0 {
+		return nil, ErrEmptyInput
+	}
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return nil, fmt.Errorf("create destination directory: %w", err)
+	}
+	staging, err := os.MkdirTemp(outDir, ".mtools-splitsz-*")
+	if err != nil {
+		return nil, fmt.Errorf("create staging directory: %w", err)
+	}
+	defer os.RemoveAll(staging)
+
+	pagesDir := filepath.Join(staging, "pages")
+	if err := os.MkdirAll(pagesDir, 0755); err != nil {
+		return nil, err
+	}
+	conf := model.NewStatelessConfiguration()
+	if err := api.SplitFile(ctx, inFile, pagesDir, 1, conf); err != nil {
+		if isPDFPasswordErr(err) {
+			return nil, fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
+		}
+		return nil, err
+	}
+	entries, err := os.ReadDir(pagesDir)
+	if err != nil {
+		return nil, err
+	}
+	var singleNames []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".pdf") {
+			singleNames = append(singleNames, e.Name())
+		}
+	}
+	sort.Slice(singleNames, func(i, j int) bool {
+		return naturalLess(singleNames[i], singleNames[j])
+	})
+
+	maxBytes := int64(maxMB * 1024 * 1024)
+	if maxBytes < 1024 {
+		maxBytes = 1024
+	}
+	baseStem := strings.TrimSuffix(filepath.Base(inFile), filepath.Ext(inFile))
+	if baseStem == "" {
+		baseStem = "document"
+	}
+
+	var curGroup []string
+	var curSize int64
+	chunkIdx := 0
+	flushGroup := func() error {
+		if len(curGroup) == 0 {
+			return nil
+		}
+		chunkIdx++
+		chunkOut := filepath.Join(staging, fmt.Sprintf("%s_part_%03d.pdf", baseStem, chunkIdx))
+		if len(curGroup) == 1 {
+			if err := replaceFileAtomic(curGroup[0], chunkOut); err != nil {
+				return err
+			}
+		} else {
+			if err := MergePDFs(ctx, curGroup, chunkOut); err != nil {
+				return err
+			}
+		}
+		curGroup = nil
+		curSize = 0
+		return nil
+	}
+
+	for _, name := range singleNames {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p := filepath.Join(pagesDir, name)
+		fi, statErr := os.Stat(p)
+		if statErr != nil {
+			return nil, statErr
+		}
+		sz := fi.Size()
+		if len(curGroup) > 0 && curSize+sz > maxBytes {
+			if err := flushGroup(); err != nil {
+				return nil, err
+			}
+		}
+		curGroup = append(curGroup, p)
+		curSize += sz
+	}
+	if err := flushGroup(); err != nil {
+		return nil, err
+	}
+	_ = os.RemoveAll(pagesDir)
+	return publishStagingPDFs(ctx, staging, outDir)
+}
+
+// MergePDFsInterleaved alternates pages from frontFile and backFile (optionally reversing backFile first).
+func MergePDFsInterleaved(ctx context.Context, frontFile, backFile, outFile string, reverseBack bool) error {
+	if strings.TrimSpace(frontFile) == "" || strings.TrimSpace(backFile) == "" {
+		return ErrEmptyInput
+	}
+	if strings.TrimSpace(outFile) == "" {
+		return ErrMissingOutput
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	outDir := filepath.Dir(outFile)
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return fmt.Errorf("create destination directory: %w", err)
+	}
+	staging, err := os.MkdirTemp(outDir, ".mtools-interleave-*")
+	if err != nil {
+		return fmt.Errorf("create staging directory: %w", err)
+	}
+	defer os.RemoveAll(staging)
+
+	conf := model.NewStatelessConfiguration()
+	preparedBack := backFile
+	if reverseBack {
+		n, err := GetPageCount(ctx, backFile)
+		if err != nil {
+			return err
+		}
+		if n > 1 {
+			revPages := make([]string, 0, n)
+			for p := n; p >= 1; p-- {
+				revPages = append(revPages, strconv.Itoa(p))
+			}
+			revPath := filepath.Join(staging, "back_reversed.pdf")
+			if err := api.CollectFile(ctx, backFile, revPath, revPages, conf); err != nil {
+				if isPDFPasswordErr(err) {
+					return fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
+				}
+				return err
+			}
+			preparedBack = revPath
+		}
+	}
+
+	stagedOut := filepath.Join(staging, "interleaved.pdf")
+	if err := api.MergeCreateZipFile(ctx, frontFile, preparedBack, stagedOut, conf); err != nil {
+		if isPDFPasswordErr(err) {
+			return fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
+		}
+		return err
+	}
+	return replaceFileAtomic(stagedOut, outFile)
 }
 
 // ExtractPages collects a page selection into a PDF, preserving the old output on failure.
@@ -246,7 +488,7 @@ func ExtractPages(ctx context.Context, inFile string, outFile string, selectedPa
 	err := api.CollectFile(ctx, inFile, outFile, cleanPages, model.NewStatelessConfiguration())
 	if err != nil {
 		if isPDFPasswordErr(err) {
-			return fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+			return fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
 		}
 		log.Error("extract failed", "file", filepath.Base(inFile), "err", pluginapi.RedactString(err.Error()))
 		return err
@@ -310,7 +552,7 @@ func GetPageCount(ctx context.Context, inFile string) (int, error) {
 	n, err := api.PageCount(ctx, f, model.NewStatelessConfiguration())
 	if err != nil {
 		if isPDFPasswordErr(err) {
-			return 0, fmt.Errorf("%w: %v", ErrPasswordRequired, err)
+			return 0, fmt.Errorf("%w (%w)", ErrPasswordRequired, err)
 		}
 		return 0, err
 	}
@@ -362,7 +604,7 @@ func FindSofficePath(customPath string) (string, error) {
 	}
 
 	// Fallback to bindiscover to bypass restricted sidecar PATH/HOME.
-	if cands := DiscoverSoffice(context.Background(), customPath, "", "", false); len(cands) > 0 {
+	if cands := discoverSoffice(context.Background(), customPath, "", "", false); len(cands) > 0 {
 		return cands[0].Path, nil
 	}
 

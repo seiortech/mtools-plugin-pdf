@@ -3,6 +3,7 @@ package pdf
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -16,8 +17,10 @@ func (u *LiveUI) handleSignShortcutLocked(spec string, session *pluginapi.UISess
 		case "escape":
 			u.closeStudioLocked(session)
 			return true
-		case "cmd+z", "ctrl+z":
+		case "mod+z", "cmd+z", "ctrl+z":
 			return u.handleStudioClickLocked("pdf.studio.undo", session)
+		case "mod+shift+z", "cmd+shift+z", "ctrl+shift+z", "ctrl+y", "cmd+y":
+			return u.handleStudioClickLocked("pdf.studio.redo", session)
 		}
 		return false
 	}
@@ -27,7 +30,7 @@ func (u *LiveUI) handleSignShortcutLocked(spec string, session *pluginapi.UISess
 			u.activeSignID = ""
 			return true
 		}
-	case "l", "cmd+l", "ctrl+l":
+	case "l", "mod+l", "cmd+l", "ctrl+l":
 		if !u.signExporting && u.signFile != nil {
 			u.lockAspect = !u.lockAspect
 			return true
@@ -36,9 +39,49 @@ func (u *LiveUI) handleSignShortcutLocked(spec string, session *pluginapi.UISess
 		if !u.signExporting && u.activeSignID != "" {
 			return u.deleteActivePlacementLocked(session)
 		}
-	case "ctrl+d", "cmd+d":
+	case "mod+d", "ctrl+d", "cmd+d":
 		if !u.signExporting && u.activeSignID != "" {
 			return u.duplicateActivePlacementLocked(session)
+		}
+	case "[":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.rotateActivePlacementLocked(-15, session)
+		}
+	case "]":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.rotateActivePlacementLocked(15, session)
+		}
+	case "arrowleft":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.nudgeActivePlacementLocked(-1, 0)
+		}
+	case "arrowright":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.nudgeActivePlacementLocked(1, 0)
+		}
+	case "arrowup":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.nudgeActivePlacementLocked(0, -1)
+		}
+	case "arrowdown":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.nudgeActivePlacementLocked(0, 1)
+		}
+	case "shift+arrowleft":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.nudgeActivePlacementLocked(-10, 0)
+		}
+	case "shift+arrowright":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.nudgeActivePlacementLocked(10, 0)
+		}
+	case "shift+arrowup":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.nudgeActivePlacementLocked(0, -10)
+		}
+	case "shift+arrowdown":
+		if !u.signExporting && u.activeSignID != "" {
+			return u.nudgeActivePlacementLocked(0, 10)
 		}
 	}
 	return false
@@ -88,6 +131,17 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 		if ev.Node == "pdf.studio.draw_canvas" {
 			pts := parseStrokePoints(ev.Value)
 			if len(pts) > 0 {
+				if u.studio.canvasW > 0 && u.studio.canvasW != studioCanvasW {
+					sx := float64(studioCanvasW) / float64(u.studio.canvasW)
+					sy := sx
+					if u.studio.canvasH > 0 {
+						sy = float64(studioCanvasH) / float64(u.studio.canvasH)
+					}
+					for i := range pts {
+						pts[i].X *= sx
+						pts[i].Y *= sy
+					}
+				}
 				col := studioInkRGBA(u.studio.inkIdx)
 				w := u.studio.penWidth
 				if u.studio.eraser {
@@ -100,9 +154,26 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 					Eraser: u.studio.eraser,
 				}
 				u.studio.strokes = append(u.studio.strokes, stroke)
+				u.studio.redoStrokes = nil
 				u.appendDrawStrokePreviewLocked(stroke, session)
 				return true
 			}
+		}
+
+	case pluginapi.UIEventFileDrop:
+		if ev.Node == "pdf.sign.empty_open_pdf" {
+			return u.handleFileDropLocked(ctx, ev.Value, session)
+		}
+		if ev.Node == "pdf.studio.photo_body" && u.studio.open {
+			paths := splitPickedPaths(ev.Value)
+			for _, p := range paths {
+				ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(p), "."))
+				if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" {
+					u.loadStudioPhotoAsyncLocked(p, session)
+					return true
+				}
+			}
+			return false
 		}
 
 	case pluginapi.UIEventChange:
@@ -133,6 +204,49 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 				u.schedulePhotoPreviewLocked(session)
 				return true
 			}
+		case "pdf.studio.contrast":
+			if v, err := strconv.ParseFloat(strings.TrimSpace(ev.Value), 64); err == nil {
+				if v < 1.0 {
+					v = 1.0
+				} else if v > 4.0 {
+					v = 4.0
+				}
+				u.studio.contrast = v
+				u.schedulePhotoPreviewLocked(session)
+				return true
+			}
+		case "pdf.studio.pen_width":
+			if v, err := strconv.ParseFloat(strings.TrimSpace(ev.Value), 64); err == nil {
+				if v < 1.0 {
+					v = 1.0
+				} else if v > 10.0 {
+					v = 10.0
+				}
+				u.studio.penWidth = v
+				return true
+			}
+		case "pdf.studio.sig_name":
+			u.studio.sigName = ev.Value
+			return false
+		case "pdf.sign.insp_opacity":
+			if v, err := strconv.ParseFloat(strings.TrimSpace(ev.Value), 64); err == nil {
+				return u.setActivePlacementOpacityLocked(v)
+			}
+		case "pdf.sign.vault_rename_input":
+			u.vaultRenameInput = ev.Value
+			return false
+		}
+
+	case pluginapi.UIEventSubmit:
+		if ev.Node == "pdf.sign.vault_rename_input" && u.vaultRenameID != "" && u.vault != nil {
+			if err := u.vault.Rename(u.vaultRenameID, u.vaultRenameInput); err != nil {
+				u.signErrMsg = u.mapPDFErrorLocked(err)
+			} else {
+				u.syncVaultAssetsLocked(session)
+			}
+			u.vaultRenameID = ""
+			u.vaultRenameInput = ""
+			return true
 		}
 
 	case pluginapi.UIEventSelect:
@@ -224,6 +338,25 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 			return u.recolorActivePlacementLocked(pdfeng.InkRed, session)
 		case "pdf.sign.insp_crisp":
 			return u.toggleActivePlacementCrispLocked(session)
+		case "pdf.sign.insp_page_prev":
+			return u.moveActivePlacementPageLocked(-1)
+		case "pdf.sign.insp_page_next":
+			return u.moveActivePlacementPageLocked(1)
+		case "pdf.sign.vault_rename_save":
+			if u.vaultRenameID != "" && u.vault != nil {
+				if err := u.vault.Rename(u.vaultRenameID, u.vaultRenameInput); err != nil {
+					u.signErrMsg = u.mapPDFErrorLocked(err)
+				} else {
+					u.syncVaultAssetsLocked(session)
+				}
+				u.vaultRenameID = ""
+				u.vaultRenameInput = ""
+				return true
+			}
+		case "pdf.sign.vault_rename_cancel":
+			u.vaultRenameID = ""
+			u.vaultRenameInput = ""
+			return true
 		}
 
 		if strings.HasPrefix(ev.Node, "pdf.sign.placed_") {
@@ -242,14 +375,26 @@ func (u *LiveUI) handleSignOrStudioEventLocked(ctx context.Context, ev pluginapi
 			id := u.resolveVaultTokenLocked(tok)
 			return u.placeVaultItemCenteredLocked(id, u.currentPage, session)
 		}
+		if strings.HasPrefix(ev.Node, "pdf.sign.vault_rename_") {
+			tok := strings.TrimPrefix(ev.Node, "pdf.sign.vault_rename_")
+			id := u.resolveVaultTokenLocked(tok)
+			if id != "" && u.vault != nil {
+				u.vaultRenameID = id
+				u.vaultRenameInput = ""
+				for _, it := range u.vault.List() {
+					if it.ID == id {
+						u.vaultRenameInput = it.Name
+						break
+					}
+				}
+				return true
+			}
+		}
 		if strings.HasPrefix(ev.Node, "pdf.sign.vault_del_") {
 			tok := strings.TrimPrefix(ev.Node, "pdf.sign.vault_del_")
 			id := u.resolveVaultTokenLocked(tok)
-			if u.vault != nil {
-				if err := u.vault.Delete(id); err != nil {
-					u.loggerLocked(session).Warn("failed to delete signature from vault", "err", pluginapi.RedactString(err.Error()))
-				}
-				u.syncVaultAssetsLocked(session)
+			if id != "" {
+				u.vaultDeleteConfirmID = id
 				return true
 			}
 		}

@@ -6,7 +6,6 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -49,10 +48,12 @@ type pageSize struct {
 }
 
 type pageAssetKey struct {
-	sourcePath string
-	docGen     uint64
-	pageNum    int
-	scale1000  int
+	sourcePath      string
+	docGen          uint64
+	pageNum         int
+	scale1000       int
+	modTimeUnixNano int64
+	fileSize        int64
 }
 
 type previewPage struct {
@@ -115,22 +116,84 @@ type LiveUI struct {
 	renderCtx     context.Context
 	renderCancel  context.CancelFunc
 
-	activeTab       string // "merge", "split", "images", "office", "sign"
+	activeTab       string // "merge", "split", "organize", "convert", "protect", "compare", "sign"
+	convertSubMode  string // "images", "office", "text_ocr"
+	protectSubMode  string // "optimize", "password", "watermark", "redact", "forms"
 	pluginsDataRoot string
+	tesseractPath   string
+	presets         *pdfeng.PresetStore
 
 	// Merge
-	mergeFiles      []liveFileItem
-	mergeOutputName string
-	mergeListPage   int
+	mergeFiles       []liveFileItem
+	mergeOutputName  string
+	mergeListPage    int
+	mergeInterleave  bool
+	mergeReverseBack bool
 
 	// Split / Extract
 	splitFile       *liveFileItem
-	splitMode       string // "all" or "range"
+	splitMode       string // "all", "range", "bookmarks", "maxsize"
 	splitSpan       string
 	splitSpanErr    string
+	splitMaxMB      string
 	splitPageRange  string
 	splitRangeErr   string
 	splitOutputName string
+
+	// Organize
+	organizeFile       *liveFileItem
+	organizeOps        []pdfeng.PageOrganizeOp
+	organizeOutputName string
+	organizeListPage   int
+
+	// Text & OCR (Convert sub-mode)
+	textFile      *liveFileItem
+	textQuery     string
+	textMatches   []pdfeng.TextMatch
+	extractedText string
+	ocrLang       string
+	ocrRunning    bool
+	ocrMsg        string
+	ocrErr        string
+
+	// Protect & Clean
+	protectFile       *liveFileItem
+	protectOutputName string
+	optScrubMeta      bool
+	optScrubAnnots    bool
+	optScrubAttach    bool
+	optScrubBookmarks bool
+	encMode           string // "lock", "unlock"
+	encUserPW         string
+	encOwnerPW        string
+	encAllowPrint     bool
+	encAllowModify    bool
+	encAllowExtract   bool
+	wmMode            string // "watermark", "bates"
+	wmText            string
+	wmPos             string
+	wmOpacity         float64
+	wmRotation        float64
+	wmOnTop           bool
+	batesPrefix       string
+	batesStart        string
+	batesDigits       string
+	redactBoxes       []pdfeng.RedactionBox
+	redactLabel       string
+	formFields        []pdfeng.FormFieldInfo
+	formValues        map[string]string
+	flattenRaster     bool
+	presetNameInput   string
+
+	// Visual Compare
+	compareFileA     *liveFileItem
+	compareFileB     *liveFileItem
+	comparePage      int
+	compareResult    *pdfeng.CompareResult
+	compareAssetRef  string
+	compareAssetFile string
+	compareBusy      bool
+	compareErr       string
 
 	// Images to PDF
 	imageFiles      []liveFileItem
@@ -147,36 +210,48 @@ type LiveUI struct {
 	officeDetectGen    uint64
 
 	// Preview & viewport state
+	closed             bool
 	docGen             uint64
 	stageGen           uint64
 	probing            bool
+	probingTab         string
 	previewPages       []previewPage
 	currentPage        int
 	zoom               float64
 	fitZoom            float64
 	viewportW          float64
 	viewportH          float64
+	previewPaneW       float64
 	viewportFromScroll bool
-	scrollY            float64
-	targetScrollY      float64
-	scrollSeq          uint64
-	scrollSmooth       bool
-	railWidth          float32
-	railCollapsed      bool
-	pageJumpExpanded   bool
-	workerWG           sync.WaitGroup
+	scrollY              float64
+	targetScrollX        float64
+	scrollHasX           bool
+	targetScrollY        float64
+	scrollSeq            uint64
+	scrollSmooth         bool
+	railWidth            float32
+	railCollapsed        bool
+	pageJumpExpanded     bool
+	pageJumpInput        string
+	shortcutsModalOpen   bool
+	undoStack            []undoSnapshot
+	redoStack            []undoSnapshot
+	workerWG             sync.WaitGroup
 
 	// Page PNG & on-disk asset cache (bounded LRU)
-	pagePNGCache     *pdfeng.PageBytesCache
-	pageAssets       map[pageAssetKey]string
-	pageAssetFiles   map[string]string
-	pageAssetLRU     *list.List
-	pageAssetElems   map[pageAssetKey]*list.Element
-	renderSem        chan struct{}
-	inFlightRenders  map[pageAssetKey]bool
-	previewRenderErr map[pageAssetKey]string
-	zoomDebounce     *time.Timer
-	assetSeq         int
+	pagePNGCache         *pdfeng.PageBytesCache
+	pageAssets           map[pageAssetKey]string
+	pageAssetFiles       map[string]string
+	pageAssetLRU         *list.List
+	pageAssetElems       map[pageAssetKey]*list.Element
+	renderSem            chan struct{}
+	inFlightRenders      map[pageAssetKey]bool
+	previewRenderErr     map[pageAssetKey]string
+	zoomDebounce         *time.Timer
+	splitDebounce        *time.Timer
+	pdfiumDownloadCancel context.CancelFunc
+	pdfiumDownloadDone   float64
+	assetSeq             int
 
 	// Output & job state
 	outputDir              string
@@ -206,6 +281,10 @@ type LiveUI struct {
 	activeSignID          string
 	nextSigSeq            int
 	lockAspect            bool
+	signUseSourceDir      bool
+	vaultDeleteConfirmID  string
+	vaultRenameID         string
+	vaultRenameInput      string
 	signStatusMsg         string
 	signErrMsg            string
 	signExporting         bool
@@ -216,7 +295,24 @@ type LiveUI struct {
 	signExportProgressMsg string
 	signExportCancel      context.CancelFunc
 	signExportGen         uint64
+	signStampText         string
+	signStampDate         bool
+	signAuditTrail        bool
+	signVerifyResults     []pdfeng.SignatureVerification
+	signVerifyRan         bool
+	signVerifyErr         string
+	queueOpen             bool
+	batchQueue            []batchQueueItem
+	batchSeq              int
 	studio                studioState
+}
+
+type batchQueueItem struct {
+	ID     string
+	Label  string
+	Job    pdfeng.PDFJob
+	Status string // "pending", "running", "done", "error"
+	Err    string
 }
 
 // NewLiveUI creates a LiveUI instance for PDF Utility.
@@ -232,12 +328,34 @@ func NewLiveUI() *LiveUI {
 		sessionCancel:    sessCancel,
 		renderCtx:        renCtx,
 		renderCancel:     renCancel,
-		activeTab:        "merge",
-		mergeOutputName:  "merged.pdf",
-		splitMode:        "all",
-		splitSpan:        "1",
-		splitOutputName:  "extracted.pdf",
-		imageOutputName:  "images.pdf",
+		activeTab:          "merge",
+		convertSubMode:     "images",
+		protectSubMode:     "optimize",
+		mergeOutputName:    "merged.pdf",
+		splitMode:          "all",
+		splitSpan:          "1",
+		splitMaxMB:         "5",
+		splitOutputName:    "extracted.pdf",
+		organizeOutputName: "organized.pdf",
+		imageOutputName:    "images.pdf",
+		ocrLang:            "eng",
+		protectOutputName:  "protected.pdf",
+		optScrubMeta:       true,
+		encMode:            "lock",
+		encAllowPrint:      true,
+		wmMode:             "watermark",
+		wmText:             "CONFIDENTIAL",
+		wmPos:              "c",
+		wmOpacity:          0.30,
+		wmRotation:         45,
+		wmOnTop:            true,
+		batesPrefix:        "DOC-",
+		batesStart:         "1",
+		batesDigits:        "6",
+		redactLabel:        "REDACTED",
+		formValues:         make(map[string]string),
+		comparePage:        1,
+		signStampDate:      true,
 		currentPage:      1,
 		zoom:             1.0,
 		fitZoom:          1.0,
@@ -389,6 +507,13 @@ func (u *LiveUI) applySettingsLocked(settings map[string]string, session *plugin
 	if v, ok := settings["pdfium_wasm_path"]; ok {
 		u.pdfiumCustomPath = strings.TrimSpace(v)
 	}
+	if v, ok := settings["tesseract_path"]; ok {
+		u.tesseractPath = pdfeng.ExpandHome(strings.TrimSpace(v))
+	}
+	if u.presets == nil && u.dataDir != "" {
+		u.presets = pdfeng.NewPresetStore(u.dataDir)
+	}
+	u.signUseSourceDir = strings.EqualFold(strings.TrimSpace(settings["sign_use_source_dir"]), "true")
 	u.scheduleOfficeDetectLocked(session)
 }
 
@@ -533,12 +658,21 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	u.mu.Lock()
 	session := u.lastSession
 	u.loggerLocked(session).Info("pdf live session closing")
+	u.closed = true
 	u.docGen++
 	u.stageGen++
 	u.officeDetectGen++
 	if u.zoomDebounce != nil {
 		u.zoomDebounce.Stop()
 		u.zoomDebounce = nil
+	}
+	if u.splitDebounce != nil {
+		u.splitDebounce.Stop()
+		u.splitDebounce = nil
+	}
+	if u.pdfiumDownloadCancel != nil {
+		u.pdfiumDownloadCancel()
+		u.pdfiumDownloadCancel = nil
 	}
 	if u.jobCancel != nil {
 		u.jobCancel()
@@ -581,6 +715,11 @@ func (u *LiveUI) Close(ctx context.Context) error {
 	u.clearImageAssetsLocked(session)
 	u.clearPlacementAssetsLocked(session)
 	u.clearVaultAssetsLocked(session)
+	if session != nil && session.AssetsDir() != "" && u.compareAssetFile != "" {
+		_ = os.Remove(filepath.Join(session.AssetsDir(), u.compareAssetFile))
+		u.compareAssetFile = ""
+		u.compareAssetRef = ""
+	}
 	if u.pagePNGCache != nil {
 		u.pagePNGCache.Clear()
 	}
@@ -730,37 +869,9 @@ func (u *LiveUI) applyDetectedSofficeLocked(session *pluginapi.UISession, cand b
 }
 
 func resolveHistoryEntryID(entries []job.HistoryEntry, targetSafeID string) string {
-	used := make(map[string]int, len(entries))
+	rawIDs := make([]string, len(entries))
 	for i, e := range entries {
-		if i >= 50 {
-			break
-		}
-		var b strings.Builder
-		for _, r := range strings.ToLower(strings.TrimSpace(e.ID)) {
-			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
-				b.WriteRune(r)
-			} else {
-				b.WriteByte('_')
-			}
-			if b.Len() >= 32 {
-				break
-			}
-		}
-		base := b.String()
-		if base == "" {
-			base = fmt.Sprintf("item_%d", i+1)
-		}
-		used[base]++
-		safeID := base
-		if used[base] > 1 {
-			safeID = fmt.Sprintf("%s_%d", base, used[base])
-			if len(safeID) > 32 {
-				safeID = safeID[:32]
-			}
-		}
-		if safeID == targetSafeID {
-			return e.ID
-		}
+		rawIDs[i] = e.ID
 	}
-	return ""
+	return pluginapi.ResolveHistoryItemID(rawIDs, targetSafeID)
 }

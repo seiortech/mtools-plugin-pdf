@@ -16,23 +16,43 @@ import (
 type OpType string
 
 const (
-	OpMerge   OpType = "merge"
-	OpSplit   OpType = "split"
-	OpExtract OpType = "extract"
-	OpImages  OpType = "images"
-	OpOffice  OpType = "office"
+	OpMerge           OpType = "merge"
+	OpMergeInterleave OpType = "merge_interleave"
+	OpSplit           OpType = "split"
+	OpSplitBookmarks  OpType = "split_bookmarks"
+	OpSplitMaxSize    OpType = "split_maxsize"
+	OpExtract         OpType = "extract"
+	OpOrganize        OpType = "organize"
+	OpOptimize        OpType = "optimize"
+	OpProtect         OpType = "protect"
+	OpUnlock          OpType = "unlock"
+	OpWatermark       OpType = "watermark"
+	OpBates           OpType = "bates"
+	OpFlatten         OpType = "flatten"
+	OpImages          OpType = "images"
+	OpOffice          OpType = "office"
 )
 
 // PDFJob configures and executes a PDF processing operation.
 type PDFJob struct {
-	Op           OpType
-	InputFiles   []string
-	OutputFile   string
-	OutputDir    string
-	PageSpan     int
-	PageRanges   []string
-	SofficePath  string
-	OfficeEngine OfficeEngine
+	Op              OpType
+	InputFiles      []string
+	OutputFile      string
+	OutputDir       string
+	PageSpan        int
+	SplitMaxMB      float64
+	PageRanges      []string
+	ReverseBack     bool
+	OrganizeOps     []PageOrganizeOp
+	OptimizeOpts    OptimizeOptions
+	ProtectOpts     ProtectOptions
+	UnlockPassword  string
+	WatermarkOpts   WatermarkOptions
+	BatesOpts       BatesOptions
+	FlattenRenderer PageRenderer
+	FlattenDPI      float64
+	SofficePath     string
+	OfficeEngine    OfficeEngine
 }
 
 // Run executes the PDF operation as a background job.
@@ -64,7 +84,7 @@ func (j PDFJob) Run(ctx context.Context, progress func(job.Progress)) (res job.R
 
 	select {
 	case <-ctx.Done():
-		return job.Result{}, job.ErrCanceled
+		return job.Result{}, ctx.Err()
 	default:
 	}
 
@@ -140,7 +160,7 @@ func (j PDFJob) Run(ctx context.Context, progress func(job.Progress)) (res job.R
 		for i, f := range cleanFiles {
 			select {
 			case <-ctx.Done():
-				return job.Result{}, job.ErrCanceled
+				return job.Result{}, ctx.Err()
 			default:
 			}
 
@@ -169,6 +189,149 @@ func (j PDFJob) Run(ctx context.Context, progress func(job.Progress)) (res job.R
 		return job.Result{
 			Outputs: outputs,
 			Summary: fmt.Sprintf("Converted %d document(s) to PDF", len(outputs)),
+		}, nil
+
+	case OpMergeInterleave:
+		if len(j.InputFiles) < 2 {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Interleaving PDF pages..."})
+		if err := MergePDFsInterleaved(ctx, j.InputFiles[0], j.InputFiles[1], j.OutputFile, j.ReverseBack); err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "Interleaved merge completed"})
+		return job.Result{
+			Outputs: []string{j.OutputFile},
+			Summary: fmt.Sprintf("Interleaved %s + %s into %s", filepath.Base(j.InputFiles[0]), filepath.Base(j.InputFiles[1]), filepath.Base(j.OutputFile)),
+		}, nil
+
+	case OpSplitBookmarks:
+		if len(j.InputFiles) == 0 || j.InputFiles[0] == "" {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Splitting by bookmarks..."})
+		outFiles, err := SplitPDFByBookmarks(ctx, j.InputFiles[0], j.OutputDir)
+		if err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "Bookmark split completed"})
+		return job.Result{
+			Outputs: outFiles,
+			Summary: fmt.Sprintf("Split %s by bookmarks into %d files", filepath.Base(j.InputFiles[0]), len(outFiles)),
+		}, nil
+
+	case OpSplitMaxSize:
+		if len(j.InputFiles) == 0 || j.InputFiles[0] == "" {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Splitting by max file size..."})
+		outFiles, err := SplitPDFByMaxSizeMB(ctx, j.InputFiles[0], j.OutputDir, j.SplitMaxMB)
+		if err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "Size split completed"})
+		return job.Result{
+			Outputs: outFiles,
+			Summary: fmt.Sprintf("Split %s into %d files (<= %.1f MB)", filepath.Base(j.InputFiles[0]), len(outFiles), j.SplitMaxMB),
+		}, nil
+
+	case OpOrganize:
+		if len(j.InputFiles) == 0 || j.InputFiles[0] == "" {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Organizing pages..."})
+		if err := OrganizePages(ctx, j.InputFiles[0], j.OutputFile, j.OrganizeOps); err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "Organize completed"})
+		return job.Result{
+			Outputs: []string{j.OutputFile},
+			Summary: fmt.Sprintf("Organized %d pages into %s", len(j.OrganizeOps), filepath.Base(j.OutputFile)),
+		}, nil
+
+	case OpOptimize:
+		if len(j.InputFiles) == 0 || j.InputFiles[0] == "" {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Optimizing and scrubbing PDF..."})
+		rep, err := OptimizeAndScrub(ctx, j.InputFiles[0], j.OutputFile, j.OptimizeOpts)
+		if err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "Optimization completed"})
+		return job.Result{
+			Outputs: []string{j.OutputFile},
+			Summary: fmt.Sprintf("Optimized %s (%d -> %d bytes, %.1f%% saved)", filepath.Base(j.OutputFile), rep.BeforeBytes, rep.AfterBytes, rep.SavedPercent),
+		}, nil
+
+	case OpProtect:
+		if len(j.InputFiles) == 0 || j.InputFiles[0] == "" {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Encrypting PDF (AES-256)..."})
+		if err := ProtectPDF(ctx, j.InputFiles[0], j.OutputFile, j.ProtectOpts); err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "Protection applied"})
+		return job.Result{
+			Outputs: []string{j.OutputFile},
+			Summary: fmt.Sprintf("Protected %s with AES-256 encryption", filepath.Base(j.OutputFile)),
+		}, nil
+
+	case OpUnlock:
+		if len(j.InputFiles) == 0 || j.InputFiles[0] == "" {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Unlocking PDF..."})
+		if err := UnlockPDF(ctx, j.InputFiles[0], j.OutputFile, j.UnlockPassword); err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "PDF unlocked"})
+		return job.Result{
+			Outputs: []string{j.OutputFile},
+			Summary: fmt.Sprintf("Unlocked %s", filepath.Base(j.OutputFile)),
+		}, nil
+
+	case OpWatermark:
+		if len(j.InputFiles) == 0 || j.InputFiles[0] == "" {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Applying watermark..."})
+		if err := ApplyWatermark(ctx, j.InputFiles[0], j.OutputFile, j.WatermarkOpts); err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "Watermark applied"})
+		return job.Result{
+			Outputs: []string{j.OutputFile},
+			Summary: fmt.Sprintf("Watermarked %s", filepath.Base(j.OutputFile)),
+		}, nil
+
+	case OpBates:
+		if len(j.InputFiles) == 0 || j.InputFiles[0] == "" {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Applying Bates numbering..."})
+		if err := ApplyBatesNumbering(ctx, j.InputFiles[0], j.OutputFile, j.BatesOpts); err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "Bates numbering applied"})
+		return job.Result{
+			Outputs: []string{j.OutputFile},
+			Summary: fmt.Sprintf("Applied Bates numbering to %s", filepath.Base(j.OutputFile)),
+		}, nil
+
+	case OpFlatten:
+		if len(j.InputFiles) == 0 || j.InputFiles[0] == "" {
+			return job.Result{}, ErrEmptyInput
+		}
+		progress(job.Progress{Done: 35, Total: 100, Unit: "%", Message: "Flattening PDF..."})
+		if err := FlattenPDF(ctx, j.InputFiles[0], j.OutputFile, j.FlattenRenderer, j.FlattenDPI); err != nil {
+			return job.Result{}, err
+		}
+		progress(job.Progress{Done: 100, Total: 100, Unit: "%", Message: "Flatten completed"})
+		return job.Result{
+			Outputs: []string{j.OutputFile},
+			Summary: fmt.Sprintf("Flattened %s", filepath.Base(j.OutputFile)),
 		}, nil
 
 	default:

@@ -34,12 +34,62 @@ var (
 
 var wasmMagicHeader = []byte{0x00, 'a', 's', 'm'}
 
+func isRestrictedSSRFIP(ip net.IP) bool {
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified())
+}
+
 func defaultPDFiumHTTPClient() *http.Client {
+	baseTransport, ok := http.DefaultTransport.(*http.Transport)
+	var transport *http.Transport
+	if ok && baseTransport != nil {
+		transport = baseTransport.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			TLSHandshakeTimeout: 15 * time.Second,
+		}
+	}
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isRestrictedSSRFIP(ip) {
+				return nil, errors.New("refusing private/loopback IP")
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ipAddr := range ips {
+			if isRestrictedSSRFIP(ipAddr.IP) {
+				return nil, errors.New("refusing private/loopback resolved IP")
+			}
+		}
+		for _, ipAddr := range ips {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			err = dialErr
+		}
+		if err == nil {
+			err = errors.New("no dialable IP addresses")
+		}
+		return nil, err
+	}
 	return &http.Client{
-		Timeout: 5 * time.Minute,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		},
+		Timeout:   5 * time.Minute,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
@@ -51,7 +101,7 @@ func defaultPDFiumHTTPClient() *http.Client {
 			if strings.EqualFold(host, "localhost") {
 				return errors.New("refusing loopback redirect")
 			}
-			if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+			if ip := net.ParseIP(host); isRestrictedSSRFIP(ip) {
 				return errors.New("refusing private/loopback IP redirect")
 			}
 			return nil
@@ -88,6 +138,9 @@ func DownloadPDFiumWASMWithClient(ctx context.Context, client *http.Client, rawU
 	if client == nil {
 		client = defaultPDFiumHTTPClient()
 	}
+	if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+		defer tr.CloseIdleConnections()
+	}
 	log := pluginapi.LoggerFromContext(ctx).With("component", "download")
 	start := time.Now()
 	log.Info("pdfium download started", "target", filepath.Base(targetPath))
@@ -107,6 +160,12 @@ func DownloadPDFiumWASMWithClient(ctx context.Context, client *http.Client, rawU
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		log.Error("pdfium download request failed", "err", pluginapi.RedactString(err.Error()))
 		return fmt.Errorf("download pdfium.wasm: %s", pluginapi.RedactString(err.Error()))
 	}
@@ -186,6 +245,10 @@ func DownloadPDFiumWASMWithClient(ctx context.Context, client *http.Client, rawU
 		}
 	}
 
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync temp pdfium.wasm: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("close temp pdfium.wasm: %w", err)
 	}

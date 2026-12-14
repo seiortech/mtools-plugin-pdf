@@ -385,20 +385,19 @@ func ConvertOfficeToPDFWithSpec(ctx context.Context, spec OfficeConvertSpec) (st
 
 // DisambiguateOfficeStems returns unique PDF base stems (without .pdf) for a batch of Office files.
 func DisambiguateOfficeStems(files []string) []string {
-	used := make(map[string]int, len(files))
+	emitted := make(map[string]bool, len(files))
 	out := make([]string, len(files))
 	for i, f := range files {
 		base := strings.TrimSuffix(filepath.Base(f), filepath.Ext(f))
 		if base == "" {
 			base = "document"
 		}
-		key := strings.ToLower(base)
-		used[key]++
-		if used[key] == 1 {
-			out[i] = base
-		} else {
-			out[i] = fmt.Sprintf("%s_%d", base, used[key])
+		candidate := base
+		for suffix := 2; emitted[strings.ToLower(candidate)]; suffix++ {
+			candidate = fmt.Sprintf("%s_%d", base, suffix)
 		}
+		emitted[strings.ToLower(candidate)] = true
+		out[i] = candidate
 	}
 	return out
 }
@@ -500,6 +499,9 @@ func replaceFileAtomic(src, dst string) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		return err
+	}
 	if runtime.GOOS == "windows" {
 		// Go's os.Rename on Windows uses MOVEFILE_REPLACE_EXISTING; never unlink dst first.
 		// Retry briefly only for transient antivirus/sharing locks.
@@ -514,6 +516,9 @@ func replaceFileAtomic(src, dst string) error {
 			time.Sleep(d)
 			if err = os.Rename(src, dst); err == nil {
 				return nil
+			}
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+				return err
 			}
 		}
 	}

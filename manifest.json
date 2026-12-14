@@ -2,8 +2,8 @@
   "schema": 1,
   "id": "com.mtools.pdf",
   "name": "PDF Utility",
-  "version": "0.2.2",
-  "description": "Merge, split, extract, convert images & office files, and stamp signatures on PDF documents.",
+  "version": "0.3.0",
+  "description": "Merge, split, organize, convert (images/office/text & OCR), protect/clean, compare, and sign PDF documents.",
   "publisher": {
     "name": "mtools Team"
   },

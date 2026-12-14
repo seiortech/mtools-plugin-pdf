@@ -10,7 +10,7 @@ func studioBrushHex(inkIdx int) string {
 	case 1:
 		return "#1432B4"
 	case 2:
-		return "#B41E1E"
+		return "#B91C1C"
 	default:
 		return "#141414"
 	}
@@ -66,6 +66,21 @@ func (u *LiveUI) buildStudioDialogLocked() pluginapi.UINode {
 	}
 	children = append(children,
 		modeBody,
+		liveNode("pdf.studio.name_row", pluginapi.UINodeRow, pluginapi.UIContainerProps{
+			Gap:   8,
+			Align: "center",
+		},
+			liveNode("pdf.studio.sig_name_lbl", pluginapi.UINodeText, pluginapi.UITextProps{
+				Text:       u.t("pdfsign.sig_name_label", "Signature Name (optional)"),
+				FontSize:   12,
+				FontWeight: 600,
+			}),
+			liveNode("pdf.studio.sig_name", pluginapi.UINodeTextInput, pluginapi.UITextInputProps{
+				Placeholder: u.t("pdfsign.sig_name_ph", "e.g., Full Name, Initials"),
+				Value:       u.studio.sigName,
+				Grow:        true,
+			}),
+		),
 		liveNode("pdf.studio.footer", pluginapi.UINodeRow, pluginapi.UIContainerProps{
 			Justify: "between",
 			Align:   "center",
@@ -95,24 +110,76 @@ func (u *LiveUI) buildStudioDialogLocked() pluginapi.UINode {
 					Disabled: !hasResult || u.signFile == nil,
 					Height:   44,
 				}),
+				liveNode("pdf.studio.save_and_place", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:    u.t("pdfsign.btn_save_and_place", "Save & Place"),
+					Variant:  "primary",
+					Disabled: !hasResult || vaultFull || u.signFile == nil,
+					Height:   44,
+				}),
 			),
 		),
 	)
 
+	studioContent := liveNode("pdf.studio.content", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+		Gap:       12,
+		Shortcuts: []string{"Escape", "Mod+Z", "Mod+Shift+Z", "Ctrl+Y"},
+	}, children...)
+
 	return liveNode("pdf.studio.dlg", pluginapi.UINodeDialog, pluginapi.UIDialogProps{
-		Title:       u.t("pdfsign.studio_title", "Signature Studio"),
-		Open:        true,
-		Blocking:    true,
-		Width:       dlgW,
+		Title:         u.t("pdfsign.studio_title", "Signature Studio"),
+		Open:          true,
+		Blocking:      true,
+		CloseOnEscape: true,
+		Width:         dlgW,
 		MaxWidth:    560,
 		BorderWidth: 4,
 		Shadow:      [2]int{8, 8},
 		Padding:     20,
-	}, children...)
+	}, studioContent)
 }
 
 func (u *LiveUI) buildStudioDrawBodyLocked(canvasW int) pluginapi.UINode {
 	hasStrokes := len(u.studio.strokes) > 0
+	canvasH := max((canvasW*studioCanvasH+studioCanvasW/2)/studioCanvasW, 100)
+	u.studio.canvasW = canvasW
+	u.studio.canvasH = canvasH
+
+	brushColor := studioBrushHex(u.studio.inkIdx)
+	brushWidth := u.studio.penWidth
+	if u.studio.eraser {
+		brushColor = ""
+		brushWidth = 14.0
+	}
+	guideY := float64(canvasH) * (185.0 / float64(studioCanvasH))
+	ops := []pluginapi.UICanvasOp{
+		{
+			Kind:  "rect",
+			Color: "#F7F9F3",
+			X:     0,
+			Y:     0,
+			W:     float64(canvasW),
+			H:     float64(canvasH),
+		},
+		{
+			Kind:  "line",
+			Color: "#B5C7AE",
+			X:     28,
+			Y:     guideY,
+			W:     float64(max(canvasW-56, 60)),
+			Width: 1,
+		},
+	}
+	if u.studio.drawPreviewRef != "" {
+		ops = append(ops, pluginapi.UICanvasOp{
+			Kind: "image",
+			Src:  u.studio.drawPreviewRef,
+			X:    0,
+			Y:    0,
+			W:    float64(canvasW),
+			H:    float64(canvasH),
+			Fit:  "contain",
+		})
+	}
 	return liveNode("pdf.studio.draw_body", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 		Gap: 10,
 	},
@@ -176,7 +243,15 @@ func (u *LiveUI) buildStudioDrawBodyLocked(canvasW int) pluginapi.UINode {
 					Variant:  "secondary",
 					Disabled: !hasStrokes,
 					Height:   36,
-					Tooltip:  u.t("pdfsign.tool_undo", "Undo") + " (Ctrl+Z)",
+					Tooltip:  u.t("pdfsign.tool_undo", "Undo") + " (Mod+Z)",
+				}),
+				liveNode("pdf.studio.redo", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+					Label:    u.t("pdfsign.tool_redo", "Redo"),
+					Icon:     "redo",
+					Variant:  "secondary",
+					Disabled: len(u.studio.redoStrokes) == 0,
+					Height:   36,
+					Tooltip:  u.t("pdfsign.tool_redo", "Redo") + " (Mod+Shift+Z)",
 				}),
 				liveNode("pdf.studio.clear", pluginapi.UINodeButton, pluginapi.UIButtonProps{
 					Label:    u.t("pdfsign.tool_clear", "Clear"),
@@ -184,36 +259,27 @@ func (u *LiveUI) buildStudioDrawBodyLocked(canvasW int) pluginapi.UINode {
 					Disabled: !hasStrokes,
 					Height:   36,
 				}),
+				liveNode("pdf.studio.pen_width", pluginapi.UINodeSlider, pluginapi.UISliderProps{
+					Label:       u.t("pdfsign.pen_width", "Stroke"),
+					Min:         1.0,
+					Max:         10.0,
+					Step:        0.5,
+					Value:       u.studio.penWidth,
+					Width:       120,
+					ValueSuffix: "px",
+				}),
 			),
 		),
 		liveNode("pdf.studio.draw_canvas", pluginapi.UINodeCanvas, pluginapi.UICanvasProps{
 			Width:       canvasW,
-			Height:      studioCanvasH,
-			Src:         u.studio.drawPreviewRef,
+			Height:      canvasH,
 			Surface:     "paper",
 			BorderWidth: 2,
 			Interactive: true,
-			BrushColor:  studioBrushHex(u.studio.inkIdx),
-			BrushWidth:  u.studio.penWidth,
+			BrushColor:  brushColor,
+			BrushWidth:  brushWidth,
 			Eraser:      u.studio.eraser,
-			Ops: []pluginapi.UICanvasOp{
-				{
-					Kind:  "rect",
-					Color: "#F7F9F3",
-					X:     0,
-					Y:     0,
-					W:     float64(canvasW),
-					H:     float64(studioCanvasH),
-				},
-				{
-					Kind:  "line",
-					Color: "#B5C7AE",
-					X:     28,
-					Y:     185,
-					W:     float64(max(canvasW-56, 60)),
-					Width: 1,
-				},
-			},
+			Ops:         ops,
 		}),
 	)
 }
@@ -247,6 +313,22 @@ func (u *LiveUI) buildStudioPhotoBodyLocked(canvasW int) pluginapi.UINode {
 				},
 			},
 		})
+	} else if u.studio.photoLoading {
+		previewNode = liveNode("pdf.studio.photo_preview_box", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
+			Width:      canvasW,
+			Height:     studioCanvasH,
+			Surface:    "ground",
+			BorderSize: 2,
+			Justify:    "center",
+			Align:      "center",
+			Padding:    20,
+		},
+			liveNode("pdf.studio.photo_loading", pluginapi.UINodeProgress, pluginapi.UIProgressProps{
+				Done:  0,
+				Total: 0,
+				Label: u.t("pdfsign.loading_photo", "Processing signature photo..."),
+			}),
+		)
 	} else {
 		previewNode = liveNode("pdf.studio.photo_preview_box", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 			Width:      canvasW,
@@ -266,6 +348,9 @@ func (u *LiveUI) buildStudioPhotoBodyLocked(canvasW int) pluginapi.UINode {
 
 	return liveNode("pdf.studio.photo_body", pluginapi.UINodeColumn, pluginapi.UIContainerProps{
 		Gap: 10,
+		FileDrop: &pluginapi.UIFileDropProps{
+			Extensions: []string{"png", "jpg", "jpeg", "webp"},
+		},
 	},
 		liveNode("pdf.studio.photo_controls_1", pluginapi.UINodeRow, pluginapi.UIContainerProps{
 			Justify: "between",
@@ -294,6 +379,15 @@ func (u *LiveUI) buildStudioPhotoBodyLocked(canvasW int) pluginapi.UINode {
 				ValueScale:  100,
 				ValueSuffix: "%",
 				Disabled:    u.studio.rawPhoto == nil,
+			}),
+			liveNode("pdf.studio.contrast", pluginapi.UINodeSlider, pluginapi.UISliderProps{
+				Label:    u.t("pdfsign.contrast", "Contrast"),
+				Min:      1.0,
+				Max:      4.0,
+				Step:     0.1,
+				Value:    u.studio.contrast,
+				Width:    sliderW,
+				Disabled: u.studio.rawPhoto == nil,
 			}),
 		),
 		liveNode("pdf.studio.photo_controls_2", pluginapi.UINodeRow, pluginapi.UIContainerProps{
@@ -324,6 +418,13 @@ func (u *LiveUI) buildStudioPhotoBodyLocked(canvasW int) pluginapi.UINode {
 				Label:    u.t("pdfsign.ink_blue", "Blue Pen"),
 				Variant:  "secondary",
 				Selected: u.studio.photoInk == pdfeng.InkBlue,
+				Disabled: u.studio.rawPhoto == nil,
+				Height:   36,
+			}),
+			liveNode("pdf.studio.photo_ink_red", pluginapi.UINodeButton, pluginapi.UIButtonProps{
+				Label:    u.t("pdfsign.ink_red", "Red Pen"),
+				Variant:  "secondary",
+				Selected: u.studio.photoInk == pdfeng.InkRed,
 				Disabled: u.studio.rawPhoto == nil,
 				Height:   36,
 			}),

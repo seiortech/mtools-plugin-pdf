@@ -171,6 +171,7 @@ func (u *LiveUI) loadSignPDFAsyncLocked(ctx context.Context, pdfPath string, ses
 	u.stageGen++
 	gen := u.stageGen
 	u.probing = true
+	u.probingTab = "sign"
 	renderer := u.renderer
 	baseCtx := u.sessionCtx
 	if baseCtx == nil {
@@ -187,6 +188,7 @@ func (u *LiveUI) loadSignPDFAsyncLocked(ctx context.Context, pdfPath string, ses
 			return
 		}
 		u.probing = false
+		u.probingTab = ""
 		u.applyLoadedSignPDFLocked(item, session)
 		u.mu.Unlock()
 		_ = u.renderAndSend(session)
@@ -198,7 +200,7 @@ func (u *LiveUI) defaultSignedOutputPathLocked() string {
 		return "signed.pdf"
 	}
 	base := strings.TrimSuffix(filepath.Base(u.signFile.Path), filepath.Ext(u.signFile.Path)) + "-signed.pdf"
-	if u.outputDir != "" {
+	if !u.signUseSourceDir && u.outputDir != "" {
 		return filepath.Join(u.outputDir, base)
 	}
 	return filepath.Join(filepath.Dir(u.signFile.Path), base)
